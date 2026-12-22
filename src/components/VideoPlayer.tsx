@@ -120,6 +120,17 @@ interface TrackMix {
   solo: boolean;
 }
 
+function formatTrackDisplayTitle(raw: string): string {
+  const stripped = raw.replace(/^MomentAudio_/i, "").trim();
+  if (!stripped) return raw;
+  const lower = stripped.toLowerCase();
+  if (lower === "desktop") return "Desktop Audio";
+  if (lower === "game") return "Game Audio";
+  if (lower === "mic" || lower === "microphone") return "Microphone";
+  if (lower === "all") return "All Audio";
+  return stripped;
+}
+
 function formatTime(secs: number, showTenths = false): string {
   if (!Number.isFinite(secs) || secs < 0) return showTenths ? "00:00.0" : "00:00";
   const m = Math.floor(secs / 60);
@@ -1982,17 +1993,18 @@ export function VideoPlayer({
                 solo: false,
               };
               const volPct = Math.round((state.muted ? 0 : state.volume) * 100);
+              const displayTitle = formatTrackDisplayTitle(track.title);
               return (
                 <div key={track.index} className="lane-sidebar lane-sidebar-audio">
                   <div className="lane-title-row">
                     <span className="nle-track-badge is-audio">A{idx + 1}</span>
                     <span
                       className="lane-label"
-                      data-tooltip={track.title}
+                      data-tooltip={displayTitle}
                       data-tooltip-pos="right"
                       data-tooltip-variant="compact"
                     >
-                      {track.title}
+                      {displayTitle}
                     </span>
                     <span className="lane-vol-pct">{volPct}%</span>
                   </div>
