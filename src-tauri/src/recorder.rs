@@ -487,8 +487,14 @@ pub fn stop_recording_detach_resume(
         } else {
             Vec::new()
         };
+        let mut saved_had_audio: Vec<bool> = Vec::new();
         if let Some(mut handle) = inner.native.take() {
             handle.stop();
+            if was_recording {
+                if let Ok(guard) = handle.single_track_had_audio.lock() {
+                    saved_had_audio = guard.clone();
+                }
+            }
             if let Ok(guard) = handle.last_error.lock() {
                 if let Some(ref err) = *guard {
                     inner.last_error = Some(err.clone());
@@ -505,14 +511,17 @@ pub fn stop_recording_detach_resume(
             inner.paused_buffer = None;
             None
         };
-        (resume, saved_out.map(|p| (p, saved_bms, saved_game, saved_labels)))
+        (
+            resume,
+            saved_out.map(|p| (p, saved_bms, saved_game, saved_labels, saved_had_audio)),
+        )
     };
 
-    if let Some((path, bms, saved_game, saved_labels)) = saved_rec_bookmarks {
+    if let Some((path, bms, saved_game, saved_labels, saved_had_audio)) = saved_rec_bookmarks {
         if path.is_file() {
-            // Losslessly tag audio tracks with MomentAudio_<App> names, +faststart, and enabled
-            // dispositions so DaVinci Resolve & Premiere Pro import every track unlocked & named.
-            tag_recording_audio_tracks(&path, &saved_labels);
+            // Losslessly drop 0-audio tracks (e.g. closed/silent apps) and tag surviving tracks
+            // with MomentAudio_<App> names, +faststart, and enabled dispositions for DaVinci Resolve.
+            tag_recording_audio_tracks(&path, &saved_labels, &saved_had_audio);
             let path_str = path.to_string_lossy().to_string();
             crate::profile::record_clip_captured();
             if !bms.is_empty() {
@@ -534,7 +543,11 @@ pub fn stop_recording_detach_resume(
     Ok((build_status(&inner), resume_cfg))
 }
 
-fn tag_recording_audio_tracks(path: &std::path::Path, raw_labels: &[String]) {
+fn tag_recording_audio_tracks(
+    path: &std::path::Path,
+    raw_labels: &[String],
+    had_audio: &[bool],
+) {
     if raw_labels.is_empty() {
         return;
     }
@@ -556,6 +569,13 @@ fn tag_recording_audio_tracks(path: &std::path::Path, raw_labels: &[String]) {
         .unwrap_or("recording.mp4");
     let tmp = parent.join(format!(".tmp_tag_{file_name}"));
 
+    // Keep only tracks that detected non-silent audio during the recording (drop closed/silent apps).
+    let active_tracks: Vec<(usize, &String)> = raw_labels
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| had_audio.get(*idx).copied().unwrap_or(true))
+        .collect();
+
     let mut args = vec![
         "-y".to_string(),
         "-v".to_string(),
@@ -563,20 +583,26 @@ fn tag_recording_audio_tracks(path: &std::path::Path, raw_labels: &[String]) {
         "-i".to_string(),
         path.to_string_lossy().to_string(),
         "-map".to_string(),
-        "0".to_string(),
+        "0:v".to_string(),
+    ];
+    for (orig_idx, _) in &active_tracks {
+        args.push("-map".to_string());
+        args.push(format!("0:a:{orig_idx}"));
+    }
+    args.extend([
         "-c".to_string(),
         "copy".to_string(),
         "-movflags".to_string(),
         "+faststart+use_metadata_tags".to_string(),
-    ];
-    for (idx, raw) in raw_labels.iter().enumerate() {
+    ]);
+    for (out_idx, (_, raw)) in active_tracks.iter().enumerate() {
         let formatted = crate::desktop_audio::format_moment_audio_track_name(raw);
         args.extend([
-            format!("-disposition:a:{idx}"),
+            format!("-disposition:a:{out_idx}"),
             "default".to_string(),
-            format!("-metadata:s:a:{idx}"),
+            format!("-metadata:s:a:{out_idx}"),
             format!("title={formatted}"),
-            format!("-metadata:s:a:{idx}"),
+            format!("-metadata:s:a:{out_idx}"),
             format!("handler_name={formatted}"),
         ]);
     }
@@ -1029,9 +1055,9 @@ pub fn save_replay_clip_inner(
     }
     fs::write(&concat_list, content).map_err(|e| format!("Failed to write concat list: {e}"))?;
 
-    // Extract unbroken continuous WAV tracks matching the exact video time span [clip_start_secs, clip_end_secs]
+    // Extract unbroken continuous WAV tracks strictly for tracks with actual audio in [clip_start_secs, clip_end_secs]
     let wav_prefix = format!("aud_{target_seq}");
-    let wav_paths = write_audio_wav_tracks(
+    let active_wavs = write_audio_wav_tracks(
         &audio_rings,
         clip_start_secs,
         clip_end_secs,
@@ -1057,7 +1083,7 @@ pub fn save_replay_clip_inner(
         "-i".to_string(),
         concat_list.to_string_lossy().to_string(),
     ];
-    for wp in &wav_paths {
+    for (_, wp) in &active_wavs {
         args.push("-i".to_string());
         args.push(wp.to_string_lossy().to_string());
     }
@@ -1065,40 +1091,40 @@ pub fn save_replay_clip_inner(
     args.push("0:v".to_string());
 
     let mut out_labels: Vec<String> = Vec::new();
-    if wav_paths.len() > 1 {
+    if active_wavs.len() > 1 {
         // Put a combined mix on stream 0 so external players (Windows Media Player, Discord, browsers)
         // hear all tracks together, while keeping separated tracks on streams 1..N for the editor.
         let mut fc = String::new();
-        for idx in 0..wav_paths.len() {
+        for idx in 0..active_wavs.len() {
             fc.push_str(&format!("[{}:a]", idx + 1));
         }
         fc.push_str(&format!(
             "amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98[amix]",
-            wav_paths.len()
+            active_wavs.len()
         ));
         args.push("-filter_complex".to_string());
         args.push(fc);
         args.push("-map".to_string());
         args.push("[amix]".to_string());
         out_labels.push("All Audio".to_string());
-        for idx in 0..wav_paths.len() {
+        for (slot_idx, (orig_idx, _)) in active_wavs.iter().enumerate() {
             args.push("-map".to_string());
-            args.push(format!("{}:a", idx + 1));
+            args.push(format!("{}:a", slot_idx + 1));
             out_labels.push(
                 track_labels
-                    .get(idx)
+                    .get(*orig_idx)
                     .cloned()
-                    .unwrap_or_else(|| format!("Audio {}", idx + 1)),
+                    .unwrap_or_else(|| format!("Audio {}", orig_idx + 1)),
             );
         }
-    } else if wav_paths.len() == 1 {
+    } else if let Some((orig_idx, _)) = active_wavs.first() {
         args.push("-map".to_string());
         args.push("1:a".to_string());
         out_labels.push(
             track_labels
-                .first()
+                .get(*orig_idx)
                 .cloned()
-                .unwrap_or_else(|| "Audio 1".to_string()),
+                .unwrap_or_else(|| format!("Audio {}", orig_idx + 1)),
         );
     }
 
@@ -1151,7 +1177,7 @@ pub fn save_replay_clip_inner(
         .output()
         .map_err(|e| format!("Failed to join replay segments: {e}"))?;
     let _ = fs::remove_file(&concat_list);
-    for wp in &wav_paths {
+    for (_, wp) in &active_wavs {
         let _ = fs::remove_file(wp);
     }
 

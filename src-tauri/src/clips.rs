@@ -973,7 +973,7 @@ fn compute_waveform_peaks_from_file(
     file: &Path,
     track_idx: Option<usize>,
     buckets: usize,
-) -> Vec<f32> {
+) -> (Vec<f32>, bool) {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-discard:v", "all", "-i"])
         .arg(file)
@@ -996,19 +996,20 @@ fn compute_waveform_peaks_from_file(
     cmd.creation_flags(CREATE_NO_WINDOW);
 
     let Ok(out) = cmd.output() else {
-        return vec![0.15; buckets];
+        return (vec![0.15; buckets], true);
     };
     if !out.status.success() || out.stdout.len() < 4 {
-        return vec![0.15; buckets];
+        return (vec![0.15; buckets], false);
     }
 
     let sample_count = out.stdout.len() / 2;
     if sample_count == 0 {
-        return vec![0.15; buckets];
+        return (vec![0.15; buckets], false);
     }
 
     let step = (sample_count as f64 / buckets as f64).max(1.0);
     let mut peaks = Vec::with_capacity(buckets);
+    let mut global_max_amp = 0.0f32;
     for b in 0..buckets {
         let start = (b as f64 * step) as usize;
         let end = (((b + 1) as f64 * step) as usize).min(sample_count);
@@ -1021,11 +1022,15 @@ fn compute_waveform_peaks_from_file(
                 max_amp = amp;
             }
         }
+        if max_amp > global_max_amp {
+            global_max_amp = max_amp;
+        }
         // Perceptual root curve so quiet voices/audio are clearly visible
         let boosted = (max_amp * 1.35).min(1.0).powf(0.5);
         peaks.push(boosted.clamp(0.04, 1.0));
     }
-    peaks
+    let had_audio = global_max_amp >= 0.0005;
+    (peaks, had_audio)
 }
 
 fn read_cached_audio_tracks(
@@ -1143,7 +1148,7 @@ fn probe_clip_audio_tracks_sync(path: String) -> Result<ClipAudioProbeResult, St
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "clip".to_string());
     let cache = audio_cache_dir();
-    let meta_cache_path = cache.join(format!("{file_stem}_tracks_v1.json"));
+    let meta_cache_path = cache.join(format!("{file_stem}_tracks_v2.json"));
 
     if let Some(tracks) = read_cached_audio_tracks(&meta_cache_path, size_bytes, modified_ms) {
         return Ok(ClipAudioProbeResult {
@@ -1211,7 +1216,7 @@ fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, S
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "clip".to_string());
     let cache = audio_cache_dir();
-    let meta_cache_path = cache.join(format!("{file_stem}_tracks_v1.json"));
+    let meta_cache_path = cache.join(format!("{file_stem}_tracks_v2.json"));
 
     // Fast path: return cached track metadata + waveform peaks in <2ms with zero FFmpeg spawns.
     if let Some(tracks) = read_cached_audio_tracks(&meta_cache_path, size_bytes, modified_ms) {
@@ -1289,7 +1294,7 @@ fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, S
     }
 
     // Compute waveform peaks for all tracks IN PARALLEL, reading tiny extracted `.m4a` files
-    // when available instead of re-demuxing the large `.mp4` video.
+    // when available instead of re-demuxing the large `.mp4` video. Omit any track with 0 audio.
     let tracks: Vec<ClipAudioTrack> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(selected.len());
         for (idx, title, out_m4a) in &selected {
@@ -1300,7 +1305,12 @@ fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, S
                     if !out_m4a.is_file() {
                         return None;
                     }
-                    let peaks = compute_waveform_peaks_from_file(ff, out_m4a, None, 720);
+                    let (peaks, had_audio) =
+                        compute_waveform_peaks_from_file(ff, out_m4a, None, 720);
+                    if !had_audio {
+                        let _ = fs::remove_file(out_m4a);
+                        return None;
+                    }
                     Some(ClipAudioTrack {
                         index: *idx,
                         title: title.clone(),
@@ -1308,7 +1318,11 @@ fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, S
                         peaks,
                     })
                 } else {
-                    let peaks = compute_waveform_peaks_from_file(ff, tgt, Some(*idx), 720);
+                    let (peaks, had_audio) =
+                        compute_waveform_peaks_from_file(ff, tgt, Some(*idx), 720);
+                    if !had_audio {
+                        return None;
+                    }
                     Some(ClipAudioTrack {
                         index: *idx,
                         title: title.clone(),
@@ -1331,7 +1345,7 @@ fn prepare_clip_audio_tracks_sync(path: String) -> Result<Vec<ClipAudioTrack>, S
         tracks: tracks.clone(),
     };
     if let Ok(bytes) = serde_json::to_vec(&cache_payload) {
-        let tmp = cache.join(format!("{file_stem}_tracks_v1.json.tmp"));
+        let tmp = cache.join(format!("{file_stem}_tracks_v2.json.tmp"));
         if fs::write(&tmp, &bytes).is_ok() {
             if fs::rename(&tmp, &meta_cache_path).is_err() {
                 let _ = fs::write(&meta_cache_path, &bytes);

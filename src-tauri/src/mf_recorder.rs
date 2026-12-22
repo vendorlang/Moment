@@ -860,6 +860,42 @@ impl AudioRingTrack {
         self.trim_old();
     }
 
+    /// Returns `true` if any non-silent audio sample occurred inside `[start_secs, end_secs]`.
+    pub fn has_audio_in_window(&self, start_secs: f64, end_secs: f64) -> bool {
+        let ch = self.channels.max(1) as usize;
+        let sr = self.sample_rate as f64;
+        let start_frame = ((start_secs.max(0.0)) * sr).round() as u64;
+        let end_frame = ((end_secs.max(start_secs)) * sr).round() as u64;
+        let real_start = start_frame.max(self.ring_start_frame);
+        let real_end = end_frame.min(self.total_written_frames);
+        if real_end <= real_start {
+            return false;
+        }
+        let mut cursor = self.ring_start_frame;
+        for chunk in &self.chunks {
+            let c_frames = chunk.frames(ch);
+            let c_end = cursor + c_frames;
+            if c_end <= real_start {
+                cursor = c_end;
+                continue;
+            }
+            if cursor >= real_end {
+                break;
+            }
+            if let RingChunk::Pcm(v) = chunk {
+                let lo = real_start.max(cursor);
+                let hi = real_end.min(c_end);
+                let s_lo = ((lo - cursor) as usize) * ch;
+                let s_hi = ((hi - cursor) as usize) * ch;
+                if v[s_lo..s_hi].iter().any(|&s| s.unsigned_abs() >= 3) {
+                    return true;
+                }
+            }
+            cursor = c_end;
+        }
+        false
+    }
+
     fn write_wav_window(&self, start_secs: f64, end_secs: f64, path: &Path) -> Result<(), String> {
         let ch = self.channels.max(1) as usize;
         let sr = self.sample_rate as f64;
@@ -982,25 +1018,32 @@ pub struct NativeRecorderHandle {
     pub video_time_ms: Arc<AtomicU64>,
     pub completed_segments: Arc<Mutex<VecDeque<CompletedSegment>>>,
     pub audio_rings: Arc<Mutex<Vec<AudioRingTrack>>>,
+    /// Per-track flag set to `true` if any non-silent audio was recorded during a SingleFile session.
+    pub single_track_had_audio: Arc<Mutex<Vec<bool>>>,
     worker: Option<JoinHandle<()>>,
     pub last_error: Arc<Mutex<Option<String>>>,
 }
 
+/// Write WAV files strictly for tracks that had actual non-silent audio during `[start_secs, end_secs]`.
+/// Returns `(original_track_index, wav_path)` pairs so silent/closed-app tracks are omitted completely.
 pub fn write_audio_wav_tracks(
     audio_rings: &Arc<Mutex<Vec<AudioRingTrack>>>,
     start_secs: f64,
     end_secs: f64,
     out_dir: &Path,
     prefix: &str,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<(usize, PathBuf)>, String> {
     let rings = audio_rings
         .lock()
         .map_err(|_| "Audio ring lock poisoned".to_string())?;
     let mut paths = Vec::with_capacity(rings.len());
     for (i, ring) in rings.iter().enumerate() {
+        if !ring.has_audio_in_window(start_secs, end_secs) {
+            continue;
+        }
         let wav_path = out_dir.join(format!("{prefix}_track_{i}.wav"));
         ring.write_wav_window(start_secs, end_secs, &wav_path)?;
-        paths.push(wav_path);
+        paths.push((i, wav_path));
     }
     Ok(paths)
 }
@@ -1088,6 +1131,8 @@ impl NativeRecorderHandle {
         let completed_worker = Arc::clone(&completed_segments);
         let audio_rings = Arc::new(Mutex::new(initial_rings));
         let rings_worker = Arc::clone(&audio_rings);
+        let single_track_had_audio = Arc::new(Mutex::new(vec![false; audio_streams.len()]));
+        let had_audio_worker = Arc::clone(&single_track_had_audio);
         let last_error = Arc::new(Mutex::new(None));
         let err_worker = Arc::clone(&last_error);
 
@@ -1258,6 +1303,7 @@ impl NativeRecorderHandle {
             // SingleFile audio tracking (lossless sample-counter timing)
             let mut single_audio_frames: Vec<u64> = vec![0; audio_streams.len()];
             let mut single_last_pkt: Vec<Instant> = vec![capture_started; audio_streams.len()];
+            let mut single_had_audio_local: Vec<bool> = vec![false; audio_streams.len()];
             // Reused scratch Vec across frames so audio draining does zero per-frame Vec allocations.
             let mut pending_chunks: Vec<Vec<u8>> = Vec::with_capacity(16);
 
@@ -1528,10 +1574,18 @@ impl NativeRecorderHandle {
                                     * 10_000_000)
                                     / sr) as i64;
                                 let end_off = start_off + (write_frames as usize) * frame_bytes;
+                                let pkt_slice = &chunk[start_off..end_off];
+                                if !single_had_audio_local[i] {
+                                    if pkt_slice.chunks_exact(4).any(|c| {
+                                        f32::from_le_bytes([c[0], c[1], c[2], c[3]]).abs() >= 1e-4
+                                    }) {
+                                        single_had_audio_local[i] = true;
+                                    }
+                                }
                                 let _ = write_mf_audio_sample(
                                     &sess.writer,
                                     sess.audio_streams[i],
-                                    &chunk[start_off..end_off],
+                                    pkt_slice,
                                     ts,
                                     (next_ts - ts).max(1),
                                 );
@@ -1682,6 +1736,9 @@ impl NativeRecorderHandle {
                 }
             }
 
+            if let Ok(mut g) = had_audio_worker.lock() {
+                *g = single_had_audio_local;
+            }
             let _ = seg_started;
             // Signal all audio capture threads to stop in parallel before joining anything.
             for a in &audio_streams {
@@ -1719,6 +1776,7 @@ impl NativeRecorderHandle {
             video_time_ms,
             completed_segments,
             audio_rings,
+            single_track_had_audio,
             worker: Some(worker),
             last_error,
         })
@@ -1773,6 +1831,11 @@ mod tests {
         assert_eq!(ring.queued_frames, 5000);
         assert_eq!(ring.ring_start_frame, 1500);
         assert_eq!(ring.total_written_frames, 6500);
+
+        // Window [0.0, 2.5) is pure silence; window [2.5, 5.0) contains the tone
+        assert!(!ring.has_audio_in_window(1.5, 2.5));
+        assert!(ring.has_audio_in_window(2.5, 5.0));
+        assert!(!ring.has_audio_in_window(3.6, 5.0));
 
         // Write a 2.5s window from t=2.5s..5.0s (covers 500 silent + 500 tone + 1500 silent)
         let tmp = std::env::temp_dir().join("moment_test_sparse_ring.wav");
