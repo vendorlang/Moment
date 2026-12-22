@@ -372,6 +372,9 @@ pub fn show_screen_notification_with_preview(
                     {
                         hide_overlay_no_activate(&w);
                         set_notification_memory_level(&w, true);
+                        std::thread::spawn(|| {
+                            crate::trim_process_working_set();
+                        });
                     }
                     #[cfg(not(target_os = "windows"))]
                     {
@@ -380,6 +383,22 @@ pub fn show_screen_notification_with_preview(
                     }
                 }
             });
+            // Destroy the hidden overlay WebView2 after 25s idle to free its entire Chromium renderer process.
+            std::thread::sleep(Duration::from_secs(25));
+            if OVERLAY_SEQ.load(Ordering::SeqCst) == seq {
+                let app_close = app_handle.clone();
+                let _ = app_handle.run_on_main_thread(move || {
+                    if OVERLAY_SEQ.load(Ordering::SeqCst) == seq {
+                        if let Some(w) = app_close.get_webview_window("overlay") {
+                            let _ = w.destroy();
+                        }
+                        std::thread::spawn(|| {
+                            std::thread::sleep(Duration::from_millis(300));
+                            crate::trim_process_working_set();
+                        });
+                    }
+                });
+            }
         }
     });
 }

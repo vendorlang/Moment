@@ -502,7 +502,7 @@ pub fn hide_tray_menu_inner(app: &AppHandle, from_blur: bool) {
         }
     });
 
-    // Drop WebView2 memory target to LOW after 2s idle while keeping reopen instantaneous.
+    // Drop WebView2 memory target to LOW after 2s idle, then destroy the renderer after 25s idle.
     let app_idle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(2000));
@@ -513,7 +513,26 @@ pub fn hide_tray_menu_inner(app: &AppHandle, from_blur: bool) {
                     if let Some(win) = app_m.get_webview_window("tray-menu") {
                         #[cfg(target_os = "windows")]
                         set_tray_memory_level(&win, true);
+                        std::thread::spawn(|| {
+                            crate::trim_process_working_set();
+                        });
                     }
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_secs(23));
+        if !IS_OPEN.load(Ordering::SeqCst) && MENU_SEQ.load(Ordering::SeqCst) == hide_seq {
+            let app_close = app_idle.clone();
+            let _ = app_idle.run_on_main_thread(move || {
+                if !IS_OPEN.load(Ordering::SeqCst) && MENU_SEQ.load(Ordering::SeqCst) == hide_seq {
+                    READY.store(false, Ordering::SeqCst);
+                    if let Some(win) = app_close.get_webview_window("tray-menu") {
+                        let _ = win.destroy();
+                    }
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(300));
+                        crate::trim_process_working_set();
+                    });
                 }
             });
         }

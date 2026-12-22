@@ -443,6 +443,7 @@ impl WgcFrameSource {
         want_gpu: bool,
         monitor_index: Option<usize>,
         gpu_index: Option<u32>,
+        target_fps: u32,
     ) -> Result<Self, String> {
         let monitor = monitor_index
             .and_then(|idx| Monitor::from_index(idx).ok())
@@ -509,12 +510,24 @@ impl WgcFrameSource {
                     gpu_ctx: gpu_cap.clone(),
                 };
 
+                // Throttle WGC compositor capture callbacks to match target FPS so 144Hz/240Hz/360Hz
+                // displays don't perform 3x-6x redundant D3D11 CopyResource + Flush calls per second.
+                let min_interval = if target_fps > 0 && target_fps <= 144 {
+                    let frame_us = 1_000_000u64 / (target_fps as u64);
+                    // Leave a small 1.2ms margin so we never miss a capture tick due to DWM phase.
+                    MinimumUpdateIntervalSettings::Custom(Duration::from_micros(
+                        frame_us.saturating_sub(1200).max(2000),
+                    ))
+                } else {
+                    MinimumUpdateIntervalSettings::Default
+                };
+
                 let settings = Settings::new(
                     mon,
                     CursorCaptureSettings::Default,
                     DrawBorderSettings::WithoutBorder,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Default,
+                    min_interval,
                     DirtyRegionSettings::Default,
                     ColorFormat::Bgra8,
                     flags,

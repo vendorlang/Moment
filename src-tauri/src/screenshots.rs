@@ -1337,7 +1337,7 @@ fn validate_screenshot_path(path: &str) -> Result<PathBuf, String> {
 
 fn hide_and_suspend_screenshot_overlay(app: &AppHandle) {
     // Invalidate any in-flight show-ready callback or safety timer for the closed capture.
-    SCREENSHOT_SEQ.fetch_add(1, Ordering::AcqRel);
+    let hide_seq = SCREENSHOT_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     #[cfg(target_os = "windows")]
     freeze_backdrop::hide();
     let app_main = app.clone();
@@ -1349,6 +1349,29 @@ fn hide_and_suspend_screenshot_overlay(app: &AppHandle) {
             let _ = w.set_size(PhysicalSize::new(1, 1));
             #[cfg(target_os = "windows")]
             set_overlay_memory_level(&w, true);
+            std::thread::spawn(|| {
+                crate::trim_process_working_set();
+            });
+        }
+    });
+    // Destroy the hidden screenshot-overlay WebView2 after 25s idle so its Chromium renderer
+    // doesn't sit in RAM while idle (Win32 freeze_backdrop still stays instant on next hotkey).
+    let app_idle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(25));
+        if SCREENSHOT_SEQ.load(Ordering::Acquire) == hide_seq {
+            let app_close = app_idle.clone();
+            let _ = app_idle.run_on_main_thread(move || {
+                if SCREENSHOT_SEQ.load(Ordering::Acquire) == hide_seq {
+                    if let Some(w) = app_close.get_webview_window("screenshot-overlay") {
+                        let _ = w.destroy();
+                    }
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                        crate::trim_process_working_set();
+                    });
+                }
+            });
         }
     });
 }

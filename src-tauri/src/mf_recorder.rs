@@ -47,8 +47,7 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::core::w;
 
-/// Frame pacing without burning a CPU core (a busy spin steals CPU from the game).
-/// Uses a high-resolution waitable timer (~0.5ms precision) with a tiny final spin.
+/// Frame pacing without burning a CPU core (pure kernel high-res waitable timer, zero busy-spin).
 struct FramePacer {
     timer: Option<HANDLE>,
 }
@@ -58,29 +57,22 @@ impl FramePacer {
         let timer = unsafe { CreateWaitableTimerExW(None, None, 0x2, 0x1F0003) }.ok();
         Self { timer }
     }
-    fn wait_until(&self, deadline: Instant, stop: &AtomicBool) {
+    fn wait_until(&self, deadline: Instant, _stop: &AtomicBool) {
         let now = Instant::now();
         if deadline <= now {
             return;
         }
-        let rem = deadline - now;
-        let slack = Duration::from_micros(300);
-        if rem > slack {
-            let sleep = rem - slack;
-            match self.timer {
-                Some(t) => unsafe {
-                    let due = -((sleep.as_nanos() / 100) as i64);
-                    if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
-                        WaitForSingleObject(t, 100);
-                    } else {
-                        thread::sleep(sleep);
-                    }
-                },
-                None => thread::sleep(sleep),
-            }
-        }
-        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-            std::hint::spin_loop();
+        let sleep = deadline - now;
+        match self.timer {
+            Some(t) => unsafe {
+                let due = -((sleep.as_nanos() / 100).max(1) as i64);
+                if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                    WaitForSingleObject(t, 100);
+                } else {
+                    thread::sleep(sleep);
+                }
+            },
+            None => thread::sleep(sleep),
         }
     }
 }
@@ -718,58 +710,139 @@ pub struct CompletedSegment {
     pub end_secs: f64,
 }
 
+enum RingChunk {
+    /// Run-length encoded silence (frame count). Uses 16 bytes for ANY duration of silence!
+    Silence(u64),
+    /// Non-silent 16-bit interleaved PCM samples (length is always a multiple of `channels`).
+    Pcm(Vec<i16>),
+}
+
+impl RingChunk {
+    #[inline]
+    fn frames(&self, channels: usize) -> u64 {
+        match self {
+            RingChunk::Silence(n) => *n,
+            RingChunk::Pcm(v) => (v.len() / channels) as u64,
+        }
+    }
+}
+
 pub struct AudioRingTrack {
     pub sample_rate: u32,
     pub channels: u16,
     ring_start_frame: u64,
     total_written_frames: u64,
     max_keep_frames: u64,
-    /// Stored as 16-bit PCM (exact format written to WAV) — cuts replay audio RAM in half.
-    samples: VecDeque<i16>,
+    /// Sparse chunked PCM ring: silent spans take O(1) memory (~16 bytes) and active audio
+    /// is stored in bounded ~1s chunks so VecDeque never triggers 2x multi-MB reallocations.
+    chunks: VecDeque<RingChunk>,
+    queued_frames: u64,
     last_real_packet_at: Instant,
 }
 
 impl AudioRingTrack {
     fn new(sample_rate: u32, channels: u16, max_keep_seconds: u64, now: Instant) -> Self {
         let max_keep_frames = (sample_rate as u64) * max_keep_seconds;
-        let ch = channels.max(1) as usize;
         Self {
             sample_rate,
             channels: channels.max(1),
             ring_start_frame: 0,
             total_written_frames: 0,
             max_keep_frames,
-            samples: VecDeque::with_capacity((max_keep_frames as usize).min(48_000 * 35) * ch),
+            chunks: VecDeque::with_capacity(64),
+            queued_frames: 0,
             last_real_packet_at: now,
         }
     }
 
     fn trim_old(&mut self) {
         let ch = self.channels as usize;
-        let cur_frames = (self.samples.len() / ch) as u64;
-        if cur_frames > self.max_keep_frames {
-            let excess = cur_frames - self.max_keep_frames;
-            self.samples.drain(..(excess as usize) * ch);
-            self.ring_start_frame += excess;
+        while self.queued_frames > self.max_keep_frames {
+            let excess = self.queued_frames - self.max_keep_frames;
+            let Some(front) = self.chunks.front_mut() else {
+                self.queued_frames = 0;
+                break;
+            };
+            match front {
+                RingChunk::Silence(n) => {
+                    if *n <= excess {
+                        let drop_n = *n;
+                        self.chunks.pop_front();
+                        self.queued_frames -= drop_n;
+                        self.ring_start_frame += drop_n;
+                    } else {
+                        *n -= excess;
+                        self.queued_frames -= excess;
+                        self.ring_start_frame += excess;
+                        break;
+                    }
+                }
+                RingChunk::Pcm(v) => {
+                    let c_frames = (v.len() / ch) as u64;
+                    if c_frames <= excess {
+                        self.chunks.pop_front();
+                        self.queued_frames -= c_frames;
+                        self.ring_start_frame += c_frames;
+                    } else {
+                        v.drain(..(excess as usize) * ch);
+                        self.queued_frames -= excess;
+                        self.ring_start_frame += excess;
+                        break;
+                    }
+                }
+            }
         }
     }
 
     fn push_f32_bytes(&mut self, bytes: &[u8]) {
         let ch = self.channels as usize;
         let frame_bytes = ch * 4;
-        let usable = (bytes.len() / frame_bytes) * frame_bytes;
-        if usable == 0 {
+        let usable_frames = (bytes.len() / frame_bytes) as u64;
+        if usable_frames == 0 {
             return;
         }
-        self.samples.extend(
-            bytes[..usable]
-                .chunks_exact(4)
-                .map(|c| {
+        let usable_bytes = (usable_frames as usize) * frame_bytes;
+        let slice = &bytes[..usable_bytes];
+
+        // Fast silence check: digital-zero packets (e.g. silent desktop keepalive or quiet mic)
+        // coalesce into O(1) Silence chunks instead of burning tens of MB of RAM.
+        let mut all_silent = true;
+        for c in slice.chunks_exact(4) {
+            let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if f.abs() >= 1e-5 {
+                all_silent = false;
+                break;
+            }
+        }
+        if all_silent {
+            self.push_silence_frames(usable_frames);
+            return;
+        }
+
+        let sample_count = (usable_frames as usize) * ch;
+        let max_chunk_samples = (self.sample_rate as usize).max(4800) * ch; // ~1s per chunk
+        let append_to_tail = match self.chunks.back() {
+            Some(RingChunk::Pcm(v)) => v.len() + sample_count <= max_chunk_samples,
+            _ => false,
+        };
+        if append_to_tail {
+            if let Some(RingChunk::Pcm(v)) = self.chunks.back_mut() {
+                v.reserve(sample_count);
+                for c in slice.chunks_exact(4) {
                     let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    (f.clamp(-1.0, 1.0) * 32767.0) as i16
-                }),
-        );
-        self.total_written_frames += (usable / frame_bytes) as u64;
+                    v.push((f.clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
+            }
+        } else {
+            let mut v = Vec::with_capacity(sample_count);
+            for c in slice.chunks_exact(4) {
+                let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                v.push((f.clamp(-1.0, 1.0) * 32767.0) as i16);
+            }
+            self.chunks.push_back(RingChunk::Pcm(v));
+        }
+        self.queued_frames += usable_frames;
+        self.total_written_frames += usable_frames;
         self.trim_old();
     }
 
@@ -777,9 +850,12 @@ impl AudioRingTrack {
         if frames == 0 {
             return;
         }
-        let ch = self.channels as usize;
-        let total = (frames as usize) * ch;
-        self.samples.resize(self.samples.len() + total, 0i16);
+        if let Some(RingChunk::Silence(n)) = self.chunks.back_mut() {
+            *n += frames;
+        } else {
+            self.chunks.push_back(RingChunk::Silence(frames));
+        }
+        self.queued_frames += frames;
         self.total_written_frames += frames;
         self.trim_old();
     }
@@ -789,14 +865,14 @@ impl AudioRingTrack {
         let sr = self.sample_rate as f64;
         let start_frame = ((start_secs.max(0.0)) * sr).round() as u64;
         let end_frame = ((end_secs.max(start_secs)) * sr).round() as u64;
-        let total_frames = end_frame.saturating_sub(start_frame).max(1) as usize;
+        let total_frames = end_frame.saturating_sub(start_frame).max(1);
 
-        let data_bytes = (total_frames * ch * 2) as u32;
+        let data_bytes = (total_frames as usize * ch * 2) as u32;
         let byte_rate = self.sample_rate * (ch as u32) * 2;
         let block_align = (ch as u16) * 2;
 
         let file = File::create(path).map_err(|e| format!("Failed to create audio wav: {e}"))?;
-        let mut w = BufWriter::new(file);
+        let mut w = BufWriter::with_capacity(64 * 1024, file);
         w.write_all(b"RIFF").map_err(|e| e.to_string())?;
         w.write_all(&(36u32.saturating_add(data_bytes)).to_le_bytes())
             .map_err(|e| e.to_string())?;
@@ -817,44 +893,75 @@ impl AudioRingTrack {
         w.write_all(&data_bytes.to_le_bytes())
             .map_err(|e| e.to_string())?;
 
-        // Build the whole PCM window in memory with slice access, then write it out in one call.
-        let total_samples = total_frames * ch;
-        let mut pcm: Vec<u8> = Vec::with_capacity(total_samples * 2);
+        // Stream directly to disk using tiny fixed buffers (zero multi-MB temporary Vec!).
+        let zero_buf = [0u8; 8192];
+        let write_zero_bytes = |out: &mut BufWriter<File>, mut rem: usize| -> Result<(), String> {
+            while rem > 0 {
+                let n = rem.min(zero_buf.len());
+                out.write_all(&zero_buf[..n]).map_err(|e| e.to_string())?;
+                rem -= n;
+            }
+            Ok(())
+        };
+
+        let mut written_frames = 0u64;
         let lead = self
             .ring_start_frame
             .saturating_sub(start_frame)
-            .min(total_frames as u64) as usize;
-        pcm.resize(lead * ch * 2, 0);
+            .min(total_frames);
+        if lead > 0 {
+            write_zero_bytes(&mut w, (lead as usize) * ch * 2)?;
+            written_frames += lead;
+        }
 
         let real_start = start_frame.max(self.ring_start_frame);
         let real_end = end_frame.min(self.total_written_frames);
         if real_end > real_start {
-            let (a, b) = self.samples.as_slices();
-            let avail = a.len() + b.len();
-            let rel_start = ((real_start - self.ring_start_frame) as usize) * ch;
-            let rel_end = (((real_end - self.ring_start_frame) as usize) * ch).min(avail);
-            if rel_start < rel_end {
-                if rel_start < a.len() {
-                    append_pcm16(&mut pcm, &a[rel_start..rel_end.min(a.len())]);
+            let mut le_buf: Vec<u8> = Vec::with_capacity(8192);
+            let mut cursor = self.ring_start_frame;
+            for chunk in &self.chunks {
+                let c_frames = chunk.frames(ch);
+                let c_end = cursor + c_frames;
+                if c_end <= real_start {
+                    cursor = c_end;
+                    continue;
                 }
-                if rel_end > a.len() {
-                    let b_start = rel_start.saturating_sub(a.len());
-                    append_pcm16(&mut pcm, &b[b_start..rel_end - a.len()]);
+                if cursor >= real_end {
+                    break;
                 }
+                let lo = real_start.max(cursor);
+                let hi = real_end.min(c_end);
+                let span_frames = hi - lo;
+                if span_frames > 0 {
+                    match chunk {
+                        RingChunk::Silence(_) => {
+                            write_zero_bytes(&mut w, (span_frames as usize) * ch * 2)?;
+                        }
+                        RingChunk::Pcm(v) => {
+                            let s_lo = ((lo - cursor) as usize) * ch;
+                            let s_hi = ((hi - cursor) as usize) * ch;
+                            for sub in v[s_lo..s_hi].chunks(4096) {
+                                le_buf.clear();
+                                for &s in sub {
+                                    le_buf.extend_from_slice(&s.to_le_bytes());
+                                }
+                                w.write_all(&le_buf).map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }
+                    written_frames += span_frames;
+                }
+                cursor = c_end;
             }
         }
-        pcm.resize(total_samples * 2, 0);
-        w.write_all(&pcm).map_err(|e| e.to_string())?;
+
+        if written_frames < total_frames {
+            let tail = total_frames - written_frames;
+            write_zero_bytes(&mut w, (tail as usize) * ch * 2)?;
+        }
+
         w.flush().map_err(|e| e.to_string())?;
         Ok(())
-    }
-}
-
-#[inline]
-fn append_pcm16(dst: &mut Vec<u8>, samples: &[i16]) {
-    dst.reserve(samples.len() * 2);
-    for &s in samples {
-        dst.extend_from_slice(&s.to_le_bytes());
     }
 }
 
@@ -910,15 +1017,14 @@ impl NativeRecorderHandle {
         monitor_index: Option<usize>,
         gpu_index: Option<u32>,
     ) -> Result<Self, String> {
-        let mut wgc = WgcFrameSource::start(codec.is_hardware(), monitor_index, gpu_index)?;
+        let clamped_fps = fps.clamp(15, 240);
+        let mut wgc = WgcFrameSource::start(codec.is_hardware(), monitor_index, gpu_index, clamped_fps)?;
         let src_w = wgc.width & !1;
         let src_h = wgc.height & !1;
 
         let frame_layout = FrameLayout::compute(src_w, src_h, resolution, capture_framing);
         let out_w = frame_layout.out_w;
         let out_h = frame_layout.out_h;
-
-        let clamped_fps = fps.clamp(15, 240);
 
         // Zero-copy GPU path (frames stay in VRAM -> hardware encoder). If the probe fails on this
         // machine, transparently fall back to the CPU readback path.
@@ -941,7 +1047,7 @@ impl NativeRecorderHandle {
         if gpu_cfg.is_none() && gpu_ctx.is_some() {
             wgc.stop();
             drop(wgc);
-            wgc = WgcFrameSource::start(false, monitor_index, gpu_index)?;
+            wgc = WgcFrameSource::start(false, monitor_index, gpu_index, clamped_fps)?;
             gpu_ctx = None;
         }
         let cpu_custom_framing = gpu_cfg.is_none() && !frame_layout.is_identity_crop_and_fit(src_w, src_h);
@@ -1083,9 +1189,8 @@ impl NativeRecorderHandle {
                 rx
             };
 
-            if is_ring {
-                prewarm_rx = Some(spawn_prewarm(cur_seg_seq + 1));
-            }
+            // Delay next-segment writer prewarm until ~1.5s before rotation so we don't keep TWO
+            // full hardware encoder MFTs (~100-150MB each) resident in RAM for the whole segment.
 
             let expected_bytes = (wgc.width as usize) * (wgc.height as usize) * 4;
             let using_gpu_path = gpu_ctx.is_some();
@@ -1153,6 +1258,8 @@ impl NativeRecorderHandle {
             // SingleFile audio tracking (lossless sample-counter timing)
             let mut single_audio_frames: Vec<u64> = vec![0; audio_streams.len()];
             let mut single_last_pkt: Vec<Instant> = vec![capture_started; audio_streams.len()];
+            // Reused scratch Vec across frames so audio draining does zero per-frame Vec allocations.
+            let mut pending_chunks: Vec<Vec<u8>> = Vec::with_capacity(16);
 
             while !stop_worker.load(Ordering::Relaxed) {
                 // Briefly wait if a fresh WGC frame is about to arrive on DWM refresh,
@@ -1282,7 +1389,7 @@ impl NativeRecorderHandle {
                             let frame_bytes = ch * 4;
                             let expected_frames_now = (global_video_secs * sr).round() as u64;
 
-                            let mut pending_chunks: Vec<Vec<u8>> = Vec::new();
+                            pending_chunks.clear();
                             let mut pending_frames: u64 = 0;
                             while let Ok(chunk) = a_stream.rx.try_recv() {
                                 let usable = (chunk.len() / frame_bytes) as u64;
@@ -1323,7 +1430,7 @@ impl NativeRecorderHandle {
                                     0
                                 };
 
-                                for chunk in pending_chunks {
+                                for chunk in pending_chunks.drain(..) {
                                     let usable = (chunk.len() / frame_bytes) as u64;
                                     if to_skip_frames >= usable {
                                         to_skip_frames -= usable;
@@ -1335,11 +1442,11 @@ impl NativeRecorderHandle {
                                 }
                                 ring.last_real_packet_at = now_audio;
                             } else if now_audio.duration_since(ring.last_real_packet_at)
-                                > Duration::from_millis(120)
+                                > Duration::from_millis(250)
                             {
                                 let guard_frames = (ring.sample_rate as u64 / 25).max(1); // ~40ms
                                 let target_fill = expected_frames_now.saturating_sub(guard_frames);
-                                if target_fill > ring.total_written_frames {
+                                if target_fill >= ring.total_written_frames + (ring.sample_rate as u64 / 4) {
                                     ring.push_silence_frames(target_fill - ring.total_written_frames);
                                 }
                             }
@@ -1457,7 +1564,7 @@ impl NativeRecorderHandle {
                     }
                 }
 
-                // 3. Rotate video segment at end of tick cleanly aligned to frame count
+                // 3. Prewarm next segment ~1.5s before rotation, then rotate cleanly at end of tick
                 if let OutputTarget::SegmentRing {
                     segment_seconds,
                     wrap_count,
@@ -1466,6 +1573,14 @@ impl NativeRecorderHandle {
                 {
                     let forced = seg_local_frame >= 1 && rotate_worker.swap(false, Ordering::AcqRel);
                     let target_frames = (*segment_seconds as i64) * (clamped_fps as i64);
+                    let prewarm_lead = ((clamped_fps as i64) * 3) / 2; // 1.5 seconds before rotation
+                    if prewarm_rx.is_none()
+                        && !forced
+                        && target_frames > prewarm_lead
+                        && seg_local_frame >= target_frames - prewarm_lead
+                    {
+                        prewarm_rx = Some(spawn_prewarm(cur_seg_seq + 1));
+                    }
                     if forced || seg_local_frame >= target_frames {
                         let done_seq = cur_seg_seq;
                         let done_path = make_seg_path(done_seq);
@@ -1540,7 +1655,6 @@ impl NativeRecorderHandle {
                                 seg_local_frame = 0;
                                 seg_frames_worker.store(0, Ordering::Release);
                                 seq_worker.store(cur_seg_seq, Ordering::Release);
-                                prewarm_rx = Some(spawn_prewarm(cur_seg_seq + 1));
                             }
                             Err(e) => {
                                 if let Ok(mut g) = err_worker.lock() {
@@ -1621,5 +1735,62 @@ impl NativeRecorderHandle {
 impl Drop for NativeRecorderHandle {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AudioRingTrack, RingChunk};
+    use std::time::Instant;
+
+    #[test]
+    fn sparse_audio_ring_coalesces_silence_and_writes_exact_wav() {
+        let mut ring = AudioRingTrack::new(1000, 2, 5, Instant::now());
+        // 2 seconds of silence -> single coalesced Silence chunk (zero PCM allocation)
+        ring.push_silence_frames(1000);
+        ring.push_silence_frames(1000);
+        assert_eq!(ring.chunks.len(), 1);
+        assert!(matches!(ring.chunks[0], RingChunk::Silence(2000)));
+
+        // Push 1000 frames of digital-zero f32 bytes -> also coalesces into Silence!
+        let zero_f32 = vec![0u8; 1000 * 2 * 4];
+        ring.push_f32_bytes(&zero_f32);
+        assert_eq!(ring.chunks.len(), 1);
+        assert!(matches!(ring.chunks[0], RingChunk::Silence(3000)));
+
+        // Push 500 frames of real non-zero audio (+0.5 on L, -0.5 on R)
+        let mut tone = Vec::with_capacity(500 * 2 * 4);
+        for _ in 0..500 {
+            tone.extend_from_slice(&0.5f32.to_le_bytes());
+            tone.extend_from_slice(&(-0.5f32).to_le_bytes());
+        }
+        ring.push_f32_bytes(&tone);
+        assert_eq!(ring.chunks.len(), 2);
+        assert_eq!(ring.queued_frames, 3500);
+
+        // Push 3 more seconds of silence -> trims oldest 1500 frames (max_keep = 5000)
+        ring.push_silence_frames(3000);
+        assert_eq!(ring.queued_frames, 5000);
+        assert_eq!(ring.ring_start_frame, 1500);
+        assert_eq!(ring.total_written_frames, 6500);
+
+        // Write a 2.5s window from t=2.5s..5.0s (covers 500 silent + 500 tone + 1500 silent)
+        let tmp = std::env::temp_dir().join("moment_test_sparse_ring.wav");
+        ring.write_wav_window(2.5, 5.0, &tmp).expect("write wav");
+        let wav = std::fs::read(&tmp).expect("read wav");
+        let _ = std::fs::remove_file(&tmp);
+
+        // 44 byte WAV header + 2500 frames * 2 channels * 2 bytes = 10044 bytes
+        assert_eq!(wav.len(), 44 + 2500 * 4);
+        let pcm = &wav[44..];
+        // Frame 499 is silent
+        assert_eq!(i16::from_le_bytes([pcm[499 * 4], pcm[499 * 4 + 1]]), 0);
+        // Frame 500 is tone (+16383, -16383)
+        let l = i16::from_le_bytes([pcm[500 * 4], pcm[500 * 4 + 1]]);
+        let r = i16::from_le_bytes([pcm[500 * 4 + 2], pcm[500 * 4 + 3]]);
+        assert!((l - 16383).abs() <= 1);
+        assert!((r + 16383).abs() <= 1);
+        // Frame 1000 is silent again
+        assert_eq!(i16::from_le_bytes([pcm[1000 * 4], pcm[1000 * 4 + 1]]), 0);
     }
 }
