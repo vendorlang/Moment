@@ -165,6 +165,7 @@ pub fn cleanup_orphan_caches() {
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     if name.starts_with(".tmp_snip_")
                         || name.starts_with(".tmp_edit_")
+                        || name.starts_with(".tmp_tag_")
                         || name.starts_with(".moment_del_")
                     {
                         let _ = fs::remove_file(&p);
@@ -1106,7 +1107,7 @@ fn probe_selected_audio_streams(
             .unwrap_or_else(|| format!("Audio Track {}", idx + 1));
 
         // Skip the auto-mixed compatibility stream in the editor when separated tracks are present
-        if streams.len() > 1 && idx == 0 && title == "All Audio" {
+        if streams.len() > 1 && idx == 0 && crate::desktop_audio::is_all_audio_mix_label(&title) {
             continue;
         }
 
@@ -2064,7 +2065,8 @@ fn trim_clip_sync(
         .as_deref()
         .map(|fp| probe_audio_stream_titles(fp, &canon_target))
         .unwrap_or_default();
-    let has_all_audio_stream = audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+    let has_all_audio_stream =
+        audio_titles.len() > 1 && crate::desktop_audio::is_all_audio_mix_label(&audio_titles[0]);
     let source_audio_indices: Vec<usize> = if has_all_audio_stream {
         (1..audio_titles.len()).collect()
     } else {
@@ -2172,13 +2174,14 @@ fn trim_clip_sync(
                 filter_parts.push(format!(
                     "{mix_inputs}amix=inputs={track_count}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.98[amix]"
                 ));
-                out_audio_labels.push("All Audio".to_string());
+                out_audio_labels.push("MomentAudio_All".to_string());
                 for &src_idx in &source_audio_indices {
+                    let raw = audio_titles
+                        .get(src_idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Track{}", src_idx + 1));
                     out_audio_labels.push(
-                        audio_titles
-                            .get(src_idx)
-                            .cloned()
-                            .unwrap_or_else(|| format!("Audio {}", src_idx + 1)),
+                        crate::desktop_audio::format_moment_audio_track_name(&raw),
                     );
                 }
             }
@@ -2234,24 +2237,37 @@ fn trim_clip_sync(
                 "-b:a".to_string(),
                 "192k".to_string(),
             ]);
-            if build_all_audio_mix {
-                for (idx, label) in out_audio_labels.iter().enumerate() {
-                    args.extend([
-                        format!("-disposition:a:{idx}"),
-                        if idx == 0 {
-                            "default".to_string()
-                        } else {
-                            "0".to_string()
-                        },
-                        format!("-metadata:s:a:{idx}"),
-                        format!("title={label}"),
-                        format!("-metadata:s:a:{idx}"),
-                        format!("handler_name={label}"),
-                    ]);
-                }
+            let final_labels: Vec<String> = if build_all_audio_mix {
+                out_audio_labels.clone()
+            } else {
+                audio_titles
+                    .iter()
+                    .map(|t| crate::desktop_audio::format_moment_audio_track_name(t))
+                    .collect()
+            };
+            for (idx, label) in final_labels.iter().enumerate() {
+                args.extend([
+                    format!("-disposition:a:{idx}"),
+                    "default".to_string(),
+                    format!("-metadata:s:a:{idx}"),
+                    format!("title={label}"),
+                    format!("-metadata:s:a:{idx}"),
+                    format!("handler_name={label}"),
+                ]);
             }
         } else {
             args.extend(["-c:a".to_string(), "copy".to_string()]);
+            for (idx, title) in audio_titles.iter().enumerate() {
+                let label = crate::desktop_audio::format_moment_audio_track_name(title);
+                args.extend([
+                    format!("-disposition:a:{idx}"),
+                    "default".to_string(),
+                    format!("-metadata:s:a:{idx}"),
+                    format!("title={label}"),
+                    format!("-metadata:s:a:{idx}"),
+                    format!("handler_name={label}"),
+                ]);
+            }
         }
 
         args.extend([
@@ -2422,7 +2438,8 @@ pub async fn export_clip_for_discord(
             .map(|fp| probe_audio_stream_titles(fp, &canon_target))
             .unwrap_or_default();
         let mix_list = audio_mix.unwrap_or_default();
-        let has_all_audio_stream = audio_titles.len() > 1 && audio_titles[0] == "All Audio";
+        let has_all_audio_stream =
+        audio_titles.len() > 1 && crate::desktop_audio::is_all_audio_mix_label(&audio_titles[0]);
         let source_audio_indices: Vec<usize> = if has_all_audio_stream {
             (1..audio_titles.len()).collect()
         } else {

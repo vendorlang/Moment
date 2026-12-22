@@ -365,7 +365,7 @@ impl PcmAudioStream {
                 while !stop_thread.load(Ordering::Relaxed)
                     && !needs_reconnect.load(Ordering::Acquire)
                 {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(100));
                 }
                 drop(stream);
                 drop(keepalive_stream);
@@ -521,7 +521,7 @@ impl PcmAudioStream {
                 while !stop_thread.load(Ordering::Relaxed)
                     && !needs_reconnect.load(Ordering::Acquire)
                 {
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(100));
                 }
                 drop(stream);
                 if !stop_thread.load(Ordering::Relaxed) {
@@ -544,31 +544,41 @@ impl PcmAudioStream {
         })
     }
 
-    /// Capture audio from a specific Windows process tree (e.g. Fortnite, Brave, Discord, Spotify).
-    pub fn start_process(process_name: &str) -> Result<Self, String> {
-        let pid = find_process_pid(process_name)
-            .ok_or_else(|| format!("'{process_name}' is not currently running."))?;
-        Self::start_pid(pid)
+    /// Dynamically capture audio from ALL independent root process trees matching `process_name`
+    /// (e.g. Brave, Discord, Spotify, Chrome). Automatically attaches if the app launches after
+    /// Moment starts buffering, re-attaches if the app restarts or switches audio devices, and
+    /// avoids pinning to a silent background/crashpad helper process.
+    pub fn start_process_auto(process_name: &str) -> Self {
+        let target_name = process_name.trim().trim_end_matches(".exe").to_string();
+        Self::start_dynamic_pid_loop(move || find_all_process_pids(&target_name))
     }
 
     /// Globally capture and mix audio from ALL running games into a single "Game Audio" track.
     /// Automatically attaches to newly launched games and forwards packets directly with zero
     /// extra mixer buffering when a single game is running so it stays phase-aligned with Desktop Audio.
     pub fn start_game_auto() -> Self {
+        Self::start_dynamic_pid_loop(find_all_game_pids)
+    }
+
+    fn start_dynamic_pid_loop<F>(pid_finder: F) -> Self
+    where
+        F: Fn() -> Vec<u32> + Send + 'static,
+    {
         let sample_rate = 48000u32;
         let channels = 2u16;
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
-        // Scan game PIDs on a separate thread so snapshot lookups never stall audio forwarding.
+        // Scan target PIDs on a separate thread using the shared cached snapshot so multiple
+        // app tracks + Game Audio never stampede Windows' kernel process table.
         let (pid_tx, pid_rx) = mpsc::sync_channel::<Vec<u32>>(4);
         let stop_scan = Arc::clone(&stop);
         let _scan_handle = thread::spawn(move || {
             while !stop_scan.load(Ordering::Relaxed) {
-                let pids = find_all_game_pids();
+                let pids = pid_finder();
                 let _ = pid_tx.try_send(pids);
-                for _ in 0..15 {
+                for _ in 0..25 {
                     if stop_scan.load(Ordering::Relaxed) {
                         break;
                     }
@@ -578,7 +588,7 @@ impl PcmAudioStream {
         });
 
         let handle = thread::spawn(move || {
-            // 10ms mixing quantum matching WASAPI's native engine period when 2+ games run simultaneously.
+            // 10ms mixing quantum matching WASAPI's native engine period when 2+ root trees run simultaneously.
             let chunk_frames = (sample_rate / 100).max(1) as usize;
             let chunk_floats = chunk_frames * (channels as usize);
             let max_queue_floats = chunk_floats * 8; // 80ms overflow guard (never truncates 10ms WASAPI packets)
@@ -615,7 +625,7 @@ impl PcmAudioStream {
                     sync_pids(&mut active, pids);
                 }
 
-                // Case 0: No game running — don't push synthetic silence ahead of real packets;
+                // Case 0: No target process running — don't push synthetic silence ahead of real packets;
                 // mf_recorder fills silent gaps cleanly and snaps the first real packet to video time.
                 if active.is_empty() {
                     if let Ok(pids) = pid_rx.recv_timeout(Duration::from_millis(40)) {
@@ -626,7 +636,7 @@ impl PcmAudioStream {
                     continue;
                 }
 
-                // Case 1 (fast path — single game process tree): forward WASAPI packets directly
+                // Case 1 (fast path — single root process tree): forward WASAPI packets directly
                 // with zero mixer hop and zero extra FIFO latency.
                 if active.len() == 1 {
                     let only_stream = active.values_mut().next().map(|(s, q)| {
@@ -634,7 +644,7 @@ impl PcmAudioStream {
                         s
                     });
                     if let Some(stream) = only_stream {
-                        match stream.rx.recv_timeout(Duration::from_millis(15)) {
+                        match stream.rx.recv_timeout(Duration::from_millis(50)) {
                             Ok(bytes) => {
                                 let _ = tx.try_send(bytes);
                                 // Drain any immediately queued burst packets without sleeping.
@@ -653,12 +663,22 @@ impl PcmAudioStream {
                     continue;
                 }
 
-                // Case 2: 2+ independent game process trees active — lossless 10ms quantum mix.
-                for (stream, q) in active.values_mut() {
-                    while let Ok(bytes) = stream.rx.try_recv() {
-                        q.reserve(bytes.len() / 4);
-                        for c in bytes.chunks_exact(4) {
-                            q.push_back(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                // Case 2: 2+ independent root process trees active — lossless 10ms quantum mix.
+                let mut disconnected_pids = Vec::new();
+                for (&pid, (stream, q)) in active.iter_mut() {
+                    loop {
+                        match stream.rx.try_recv() {
+                            Ok(bytes) => {
+                                q.reserve(bytes.len() / 4);
+                                for c in bytes.chunks_exact(4) {
+                                    q.push_back(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                disconnected_pids.push(pid);
+                                break;
+                            }
                         }
                     }
                     // Only discard genuinely stale backlog (>80ms), never normal 10ms-20ms WASAPI packets.
@@ -666,6 +686,9 @@ impl PcmAudioStream {
                         let excess = q.len() - trim_target_floats;
                         q.drain(..excess);
                     }
+                }
+                for dead_pid in disconnected_pids {
+                    active.remove(&dead_pid);
                 }
 
                 // Emit complete 10ms quanta whenever any active stream has a full quantum ready
@@ -688,6 +711,13 @@ impl PcmAudioStream {
                     }
                     let _ = tx.try_send(out_bytes.clone());
                     emitted += 1;
+                }
+
+                if emitted == 0 && active.values().all(|(_, q)| q.is_empty()) {
+                    thread::sleep(Duration::from_millis(40));
+                    multi_start = std::time::Instant::now();
+                    multi_tick = 0;
+                    continue;
                 }
 
                 multi_tick += 1;
@@ -772,10 +802,8 @@ impl PcmAudioStream {
                 .or_else(|_| try_init(200_000))
                 .or_else(|_| try_init(0));
             let Ok((audio_client, h_event, capture_client)) = init_result else {
-                // Keep thread idle cleanly until stop; mf_recorder handles silent gaps.
-                while !stop_thread.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(40));
-                }
+                // Exit immediately so `tx` drops and the dynamic manager can retry on the next scan
+                // (e.g. if the target process was still initializing or audio routing changed).
                 #[cfg(target_os = "windows")]
                 if let Some(h) = mmcss_handle {
                     unsafe {
@@ -788,18 +816,32 @@ impl PcmAudioStream {
             let block_align = desired_format.get_blockalign() as usize;
             let mut scratch = vec![0u8; 4800 * block_align]; // 100ms scratch buffer, grows if needed
             let mut batch: Vec<u8> = Vec::with_capacity(960 * block_align);
+            let mut consecutive_errs: u32 = 0;
+            let mut was_audible = false;
 
             while !stop_thread.load(Ordering::Relaxed) {
-                if h_event.wait_for_event(20).is_err() {
+                if h_event.wait_for_event(50).is_err() {
                     continue;
                 }
 
                 batch.clear();
+                let mut fatal_err = false;
+                let mut has_non_silent = false;
                 // Drain ALL ready WASAPI packets per wakeup so the capture ring never
                 // accumulates multi-packet lag behind Desktop Audio.
                 loop {
-                    let next_frames = capture_client.get_next_packet_size().unwrap_or(None);
+                    let next_frames = match capture_client.get_next_packet_size() {
+                        Ok(nf) => nf,
+                        Err(_) => {
+                            consecutive_errs += 1;
+                            if consecutive_errs >= 5 {
+                                fatal_err = true;
+                            }
+                            break;
+                        }
+                    };
                     if next_frames == Some(0) {
+                        consecutive_errs = 0;
                         break;
                     }
                     if let Some(nf) = next_frames {
@@ -810,6 +852,7 @@ impl PcmAudioStream {
                     }
                     match capture_client.read_from_device(&mut scratch) {
                         Ok((frames, flags)) => {
+                            consecutive_errs = 0;
                             if frames == 0 {
                                 break;
                             }
@@ -817,20 +860,39 @@ impl PcmAudioStream {
                             if flags.silent {
                                 // Per WASAPI spec, AUDCLNT_BUFFERFLAGS_SILENT buffers may contain
                                 // stale/uninitialized audio memory and must be zeroed explicitly.
-                                batch.resize(batch.len() + bytes_read, 0u8);
+                                if has_non_silent {
+                                    batch.resize(batch.len() + bytes_read, 0u8);
+                                }
                             } else {
+                                has_non_silent = true;
                                 batch.extend_from_slice(&scratch[..bytes_read]);
                             }
                         }
-                        Err(_) => break,
+                        Err(_) => {
+                            consecutive_errs += 1;
+                            if consecutive_errs >= 5 {
+                                fatal_err = true;
+                            }
+                            break;
+                        }
                     }
                     if next_frames.is_none() {
                         break;
                     }
                 }
 
-                if !batch.is_empty() {
+                if fatal_err {
+                    // Device invalidated or target process closed — exit so dynamic loop re-attaches cleanly.
+                    break;
+                }
+
+                // Suppress continuous silent WASAPI wakeups (100/sec per idle app track!) —
+                // mf_recorder fills silent gaps automatically with O(1) Silence chunks.
+                if has_non_silent && !batch.is_empty() {
+                    was_audible = true;
                     let _ = tx.try_send(batch.clone());
+                } else if was_audible {
+                    was_audible = false;
                 }
             }
 
@@ -913,32 +975,10 @@ fn snapshot_processes() -> Vec<(String, u32, u32)> {
     out
 }
 
-fn find_process_pid(process_name: &str) -> Option<u32> {
-    let clean = process_name.trim().trim_end_matches(".exe");
-    #[cfg(target_os = "windows")]
-    {
-        let procs = snapshot_processes();
-        // Prefer the root of the process tree (parent is not the same executable) so
-        // application-loopback capture with include-tree covers every child audio process.
-        let matches: Vec<&(String, u32, u32)> = procs
-            .iter()
-            .filter(|(n, _, _)| n.eq_ignore_ascii_case(clean))
-            .collect();
-        let root = matches.iter().find(|(_, _, ppid)| {
-            !matches
-                .iter()
-                .any(|(_, pid, _)| pid == ppid)
-        });
-        return root.or(matches.first()).map(|(_, pid, _)| *pid);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = clean;
-        None
-    }
-}
-
-fn dedupe_game_root_pids(procs: &[(String, u32, u32)]) -> Vec<u32> {
+fn dedupe_matching_root_pids<F>(procs: &[(String, u32, u32)], predicate: F) -> Vec<u32>
+where
+    F: Fn(&str) -> bool,
+{
     let parent_of: std::collections::HashMap<u32, u32> = procs
         .iter()
         .map(|(_, pid, ppid)| (*pid, *ppid))
@@ -946,11 +986,7 @@ fn dedupe_game_root_pids(procs: &[(String, u32, u32)]) -> Vec<u32> {
 
     let matched: Vec<u32> = procs
         .iter()
-        .filter(|(name, _, _)| {
-            GAME_PROCESS_CANDIDATES
-                .iter()
-                .any(|&(cand, _)| name.eq_ignore_ascii_case(cand))
-        })
+        .filter(|(name, _, _)| predicate(name))
         .map(|(_, pid, _)| *pid)
         .collect();
     let matched_set: HashSet<u32> = matched.iter().copied().collect();
@@ -961,7 +997,7 @@ fn dedupe_game_root_pids(procs: &[(String, u32, u32)]) -> Vec<u32> {
         if !seen.insert(pid) {
             continue;
         }
-        // Skip any matched game PID that already has a matched ancestor, because
+        // Skip any matched PID that already has a matched ancestor, because
         // `include_tree = true` on the root PID already captures all child audio.
         let mut has_matched_ancestor = false;
         let mut cur = pid;
@@ -985,13 +1021,118 @@ fn dedupe_game_root_pids(procs: &[(String, u32, u32)]) -> Vec<u32> {
     roots
 }
 
+fn dedupe_process_root_pids(procs: &[(String, u32, u32)], process_name: &str) -> Vec<u32> {
+    let clean = process_name.trim().trim_end_matches(".exe");
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    dedupe_matching_root_pids(procs, |name| name.eq_ignore_ascii_case(clean))
+}
+
+fn dedupe_game_root_pids(procs: &[(String, u32, u32)]) -> Vec<u32> {
+    dedupe_matching_root_pids(procs, |name| {
+        GAME_PROCESS_CANDIDATES
+            .iter()
+            .any(|&(cand, _)| name.eq_ignore_ascii_case(cand))
+    })
+}
+
+/// Shared 2-second TTL process snapshot cache so multiple per-app audio tracks and Game Audio
+/// share a single `CreateToolhelp32Snapshot` kernel walk instead of calling it once per track.
+#[cfg(target_os = "windows")]
+fn snapshot_processes_cached() -> Arc<Vec<(String, u32, u32)>> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    static CACHE: OnceLock<Mutex<(Instant, Arc<Vec<(String, u32, u32)>>)>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        let initial = Arc::new(snapshot_processes());
+        Mutex::new((Instant::now(), initial))
+    });
+    if let Ok(mut guard) = lock.lock() {
+        if guard.0.elapsed() < Duration::from_millis(2000) {
+            return Arc::clone(&guard.1);
+        }
+        let fresh = Arc::new(snapshot_processes());
+        guard.0 = Instant::now();
+        guard.1 = Arc::clone(&fresh);
+        return fresh;
+    }
+    Arc::new(snapshot_processes())
+}
+
+pub fn find_all_process_pids(process_name: &str) -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        let snap = snapshot_processes_cached();
+        return dedupe_process_root_pids(&snap, process_name);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = process_name;
+        Vec::new()
+    }
+}
+
 pub fn find_all_game_pids() -> Vec<u32> {
     #[cfg(target_os = "windows")]
     {
-        return dedupe_game_root_pids(&snapshot_processes());
+        let snap = snapshot_processes_cached();
+        return dedupe_game_root_pids(&snap);
     }
     #[cfg(not(target_os = "windows"))]
     Vec::new()
+}
+
+/// Format an audio track label cleanly for external editors like DaVinci Resolve & Premiere Pro,
+/// e.g. `"brave"` -> `"MomentAudio_Brave"`, `"Desktop Audio"` -> `"MomentAudio_Desktop"`.
+pub fn format_moment_audio_track_name(raw_label: &str) -> String {
+    let mut trimmed = raw_label.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("MomentAudio_")
+        .or_else(|| trimmed.strip_prefix("momentaudio_"))
+    {
+        trimmed = rest.trim();
+    }
+    if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        trimmed = &trimmed[..trimmed.len() - 4];
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "all audio" | "all" => return "MomentAudio_All".to_string(),
+        "desktop audio" | "desktop" => return "MomentAudio_Desktop".to_string(),
+        "game audio" | "game" => return "MomentAudio_Game".to_string(),
+        "microphone" | "mic" => return "MomentAudio_Microphone".to_string(),
+        _ => {}
+    }
+
+    let mut suffix = String::new();
+    let mut cap_next = true;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if cap_next {
+                suffix.push(ch.to_ascii_uppercase());
+                cap_next = false;
+            } else {
+                suffix.push(ch);
+            }
+        } else {
+            cap_next = true;
+        }
+    }
+
+    if suffix.is_empty() {
+        "MomentAudio_Track".to_string()
+    } else {
+        format!("MomentAudio_{suffix}")
+    }
+}
+
+/// Returns true if a track title/handler represents Moment's compatibility combined mix track.
+pub fn is_all_audio_mix_label(label: &str) -> bool {
+    let t = label.trim();
+    t.eq_ignore_ascii_case("All Audio") || t.eq_ignore_ascii_case("MomentAudio_All")
 }
 
 pub fn find_game_audio_process() -> Option<(String, String, u32)> {
@@ -1487,7 +1628,10 @@ ForEach-Object { "$($_.ProcessName)|$($_.Id)" }
 
 #[cfg(test)]
 mod tests {
-    use super::dedupe_game_root_pids;
+    use super::{
+        dedupe_game_root_pids, dedupe_process_root_pids, format_moment_audio_track_name,
+        is_all_audio_mix_label,
+    };
 
     #[test]
     fn dedupes_valorant_parent_and_shipping_child() {
@@ -1527,5 +1671,35 @@ mod tests {
             ("helper".to_string(), 20, 10),
         ];
         assert_eq!(dedupe_game_root_pids(&procs), vec![10]);
+    }
+
+    #[test]
+    fn captures_all_independent_roots_for_multi_process_apps() {
+        let procs = vec![
+            ("explorer".to_string(), 10, 1),
+            // Background/crashpad helper root + main browser root + audio child
+            ("brave".to_string(), 100, 10),
+            ("brave".to_string(), 200, 10),
+            ("brave".to_string(), 201, 200),
+            ("brave".to_string(), 202, 200),
+        ];
+        assert_eq!(dedupe_process_root_pids(&procs, "brave"), vec![100, 200]);
+    }
+
+    #[test]
+    fn formats_moment_audio_track_names_cleanly() {
+        assert_eq!(format_moment_audio_track_name("brave"), "MomentAudio_Brave");
+        assert_eq!(format_moment_audio_track_name("Discord"), "MomentAudio_Discord");
+        assert_eq!(format_moment_audio_track_name("Desktop Audio"), "MomentAudio_Desktop");
+        assert_eq!(format_moment_audio_track_name("Game Audio"), "MomentAudio_Game");
+        assert_eq!(format_moment_audio_track_name("Microphone"), "MomentAudio_Microphone");
+        assert_eq!(format_moment_audio_track_name("All Audio"), "MomentAudio_All");
+        assert_eq!(
+            format_moment_audio_track_name("MomentAudio_Brave"),
+            "MomentAudio_Brave"
+        );
+        assert!(is_all_audio_mix_label("All Audio"));
+        assert!(is_all_audio_mix_label("MomentAudio_All"));
+        assert!(!is_all_audio_mix_label("MomentAudio_Brave"));
     }
 }

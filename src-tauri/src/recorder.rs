@@ -161,10 +161,9 @@ fn build_audio_streams(
                 labels.push(track.label.clone());
             }
         } else if let Some(proc_name) = id.strip_prefix("app:") {
-            if let Ok(s) = PcmAudioStream::start_process(proc_name) {
-                streams.push(s);
-                labels.push(track.label.clone());
-            }
+            let s = PcmAudioStream::start_process_auto(proc_name);
+            streams.push(s);
+            labels.push(track.label.clone());
         }
     }
 
@@ -483,6 +482,11 @@ pub fn stop_recording_detach_resume(
             inner.current_recording_game = None;
             None
         };
+        let saved_labels = if was_recording {
+            inner.audio_track_labels.clone()
+        } else {
+            Vec::new()
+        };
         if let Some(mut handle) = inner.native.take() {
             handle.stop();
             if let Ok(guard) = handle.last_error.lock() {
@@ -501,11 +505,14 @@ pub fn stop_recording_detach_resume(
             inner.paused_buffer = None;
             None
         };
-        (resume, saved_out.map(|p| (p, saved_bms, saved_game)))
+        (resume, saved_out.map(|p| (p, saved_bms, saved_game, saved_labels)))
     };
 
-    if let Some((path, bms, saved_game)) = saved_rec_bookmarks {
+    if let Some((path, bms, saved_game, saved_labels)) = saved_rec_bookmarks {
         if path.is_file() {
+            // Losslessly tag audio tracks with MomentAudio_<App> names, +faststart, and enabled
+            // dispositions so DaVinci Resolve & Premiere Pro import every track unlocked & named.
+            tag_recording_audio_tracks(&path, &saved_labels);
             let path_str = path.to_string_lossy().to_string();
             crate::profile::record_clip_captured();
             if !bms.is_empty() {
@@ -525,6 +532,72 @@ pub fn stop_recording_detach_resume(
 
     let inner = state.inner.lock().unwrap_or_else(|e| e.into_inner());
     Ok((build_status(&inner), resume_cfg))
+}
+
+fn tag_recording_audio_tracks(path: &std::path::Path, raw_labels: &[String]) {
+    if raw_labels.is_empty() {
+        return;
+    }
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() == 0 || meta.len() > 1_500_000_000 {
+        return;
+    }
+    let Ok(ffmpeg) = resolve_ffmpeg() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("recording.mp4");
+    let tmp = parent.join(format!(".tmp_tag_{file_name}"));
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-v".to_string(),
+        "error".to_string(),
+        "-i".to_string(),
+        path.to_string_lossy().to_string(),
+        "-map".to_string(),
+        "0".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        "-movflags".to_string(),
+        "+faststart+use_metadata_tags".to_string(),
+    ];
+    for (idx, raw) in raw_labels.iter().enumerate() {
+        let formatted = crate::desktop_audio::format_moment_audio_track_name(raw);
+        args.extend([
+            format!("-disposition:a:{idx}"),
+            "default".to_string(),
+            format!("-metadata:s:a:{idx}"),
+            format!("title={formatted}"),
+            format!("-metadata:s:a:{idx}"),
+            format!("handler_name={formatted}"),
+        ]);
+    }
+    args.push(tmp.to_string_lossy().to_string());
+
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.args(&args);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    if let Ok(out) = cmd.output() {
+        if out.status.success()
+            && fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false)
+        {
+            if fs::rename(&tmp, path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            return;
+        }
+    }
+    let _ = fs::remove_file(&tmp);
 }
 
 pub fn stop_recording_inner(state: &RecorderState) -> Result<RecorderStatus, String> {
@@ -1053,17 +1126,18 @@ pub fn save_replay_clip_inner(
         "+faststart+use_metadata_tags".to_string(),
     ]);
     for (idx, label) in out_labels.iter().enumerate() {
+        let formatted = crate::desktop_audio::format_moment_audio_track_name(label);
+        // Mark EVERY audio track with `default` disposition so FFmpeg sets `tkhd.flags = 0x3`
+        // (`TRACK_ENABLED | TRACK_IN_MOVIE`, `alternate_group = 0`) on all tracks — preventing
+        // DaVinci Resolve & Premiere Pro from importing secondary tracks as locked/disabled,
+        // while standard media players still play stream 0 (`MomentAudio_All`) cleanly.
         args.extend([
             format!("-disposition:a:{idx}"),
-            if idx == 0 {
-                "default".to_string()
-            } else {
-                "0".to_string()
-            },
+            "default".to_string(),
             format!("-metadata:s:a:{idx}"),
-            format!("title={label}"),
+            format!("title={formatted}"),
             format!("-metadata:s:a:{idx}"),
-            format!("handler_name={label}"),
+            format!("handler_name={formatted}"),
         ]);
     }
     args.push(out_path.to_string_lossy().to_string());
