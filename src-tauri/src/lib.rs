@@ -631,11 +631,7 @@ struct ClipSoundSettings {
 fn get_clip_sound_settings() -> ClipSoundSettings {
     let cfg = load_config();
     let enabled = cfg.clip_sound_enabled && cfg.clip_sound != "off";
-    let sound = if cfg.clip_sound == "off" {
-        "chime".to_string()
-    } else {
-        cfg.clip_sound
-    };
+    let sound = sound::normalize_clip_sound(&cfg.clip_sound);
     ClipSoundSettings {
         clip_sound: sound,
         clip_sound_enabled: enabled,
@@ -646,7 +642,7 @@ fn get_clip_sound_settings() -> ClipSoundSettings {
 #[tauri::command]
 fn set_clip_sound(clip_sound: String) -> Result<ClipSoundSettings, String> {
     let mut cfg = load_config();
-    cfg.clip_sound = clip_sound;
+    cfg.clip_sound = sound::normalize_clip_sound(&clip_sound);
     save_config(&cfg)?;
     Ok(ClipSoundSettings {
         clip_sound: cfg.clip_sound,
@@ -3309,6 +3305,21 @@ pub fn run() {
             let _ = tray_builder.build(app)?;
 
             if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = win.with_webview(|wv| unsafe {
+                        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
+                        use windows_core::Interface;
+                        if let Ok(core) = wv.controller().CoreWebView2() {
+                            if let Ok(settings) = core.Settings() {
+                                if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                                    let _ = s4.SetIsGeneralAutofillEnabled(false);
+                                    let _ = s4.SetIsPasswordAutosaveEnabled(false);
+                                }
+                            }
+                        }
+                    });
+                }
                 if let Some(icon) = app.default_window_icon().cloned() {
                     let _ = win.set_icon(icon);
                 }

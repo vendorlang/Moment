@@ -1796,6 +1796,7 @@ export function ImageEditor({
                     ref={textInputRef}
                     key={textInput.id}
                     type="text"
+                    autoComplete="off"
                     className="image-floating-text-input"
                     style={{
                       left: textInput.screenX,
@@ -2027,6 +2028,7 @@ export function ImageEditor({
                                 <input
                                   type="text"
                                   className="image-font-search"
+                                  autoComplete="off"
                                   placeholder="Search computer fonts..."
                                   value={fontSearch}
                                   autoFocus

@@ -1109,15 +1109,6 @@ export const SettingsView = memo(function SettingsView({
     { value: "shutter", label: "Camera Shutter" },
     { value: "retro", label: "Retro Coin" },
     { value: "chord", label: "Warm Chord" },
-    { value: "duck", label: "Duck Quack", tag: "Fun" },
-    { value: "meow", label: "Cat Meow", tag: "Fun" },
-    { value: "dog", label: "Dog Bark", tag: "Fun" },
-    { value: "frog", label: "Frog Ribbit", tag: "Fun" },
-    { value: "laser", label: "Laser Pew", tag: "Fun" },
-    { value: "levelup", label: "Level Up", tag: "Fun" },
-    { value: "bubble", label: "Water Bubble", tag: "Fun" },
-    { value: "boing", label: "Cartoon Boing", tag: "Fun" },
-    { value: "horn", label: "Mini Airhorn", tag: "Fun" },
     { value: "custom", label: "Custom File" },
   ];
 
@@ -2057,6 +2048,8 @@ export const SettingsView = memo(function SettingsView({
               ref={clipFmtInputRef}
               type="text"
               className="name-format-input"
+              autoComplete="off"
+              spellCheck={false}
               value={clipNameFormat}
               placeholder="Clip_{date}_{time}"
               onChange={(e) =>
@@ -2087,6 +2080,8 @@ export const SettingsView = memo(function SettingsView({
               ref={recFmtInputRef}
               type="text"
               className="name-format-input"
+              autoComplete="off"
+              spellCheck={false}
               value={recordingNameFormat}
               placeholder="Recording_{date}_{time}"
               onChange={(e) =>
@@ -2117,6 +2112,8 @@ export const SettingsView = memo(function SettingsView({
               ref={shotFmtInputRef}
               type="text"
               className="name-format-input"
+              autoComplete="off"
+              spellCheck={false}
               value={screenshotNameFormat}
               placeholder="Screenshot_{date}_{time}"
               onChange={(e) =>

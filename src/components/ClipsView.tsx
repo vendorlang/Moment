@@ -95,7 +95,7 @@ interface ClipsViewProps {
   onToggleFavorite: (paths: string[], favorite: boolean) => Promise<void>;
   onCreateFolder: (name: string) => Promise<void>;
   onRenameFolder: (folderId: string, name: string) => Promise<void>;
-  onDeleteFolder: (folderId: string, folderName: string) => Promise<void>;
+  onDeleteFolder: (folderId: string, folderName: string, filesDeleted?: boolean) => Promise<void>;
   onAssignToFolder: (
     paths: string[],
     folderId: string | null,
@@ -178,6 +178,9 @@ export const ClipsView = memo(function ClipsView({
   const [folderNameInput, setFolderNameInput] = useState("");
   const [folderModalError, setFolderModalError] = useState<string | null>(null);
   const [savingFolder, setSavingFolder] = useState(false);
+  const [pendingDeleteFolder, setPendingDeleteFolder] = useState<LibraryFolder | null>(null);
+  const [deleteFolderFiles, setDeleteFolderFiles] = useState(false);
+  const [deletingFolder, setDeletingFolder] = useState(false);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
 
   // Multi-select, context menu & delete confirmation state
@@ -392,6 +395,7 @@ export const ClipsView = memo(function ClipsView({
         setFolderModal(null);
         setDetailsClip(null);
         setPendingDeletePaths([]);
+        if (!deletingFolder) setPendingDeleteFolder(null);
         setSelectedPaths(new Set());
         return;
       }
@@ -402,6 +406,7 @@ export const ClipsView = memo(function ClipsView({
         folderModal ||
         detailsClip ||
         pendingDeletePaths.length > 0 ||
+        Boolean(pendingDeleteFolder) ||
         visibleClips.length === 0
       ) {
         return;
@@ -484,6 +489,8 @@ export const ClipsView = memo(function ClipsView({
     folderModal,
     detailsClip,
     pendingDeletePaths.length,
+    pendingDeleteFolder,
+    deletingFolder,
   ]);
 
   const toolsReady = Boolean(report?.ffmpeg_path);
@@ -1220,7 +1227,8 @@ export const ClipsView = memo(function ClipsView({
                 onClick={() => {
                   const f = contextMenu.folder;
                   closeContextMenu();
-                  onDeleteFolder(f.id, f.name);
+                  setDeleteFolderFiles(false);
+                  setPendingDeleteFolder(f);
                 }}
               >
                 <Trash2 size={14} />
@@ -1451,44 +1459,61 @@ export const ClipsView = memo(function ClipsView({
       {folderModal && (
         <div
           className="modal-backdrop"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!savingFolder) setFolderModal(null);
+          role="dialog"
+          aria-modal="true"
+          aria-label={folderModal.mode === "create" ? "Create folder" : "Rename folder"}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              if (!savingFolder) setFolderModal(null);
+            }
           }}
         >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>
-                {folderModal.mode === "create" ? "Create Folder" : "Rename Folder"}
-              </h3>
+              <div className="modal-title-group">
+                <span className="modal-icon-badge">
+                  <FolderPlus size={15} />
+                </span>
+                <h3>
+                  {folderModal.mode === "create" ? "Create Folder" : "Rename Folder"}
+                </h3>
+              </div>
               <button
                 type="button"
-                className="toast-close"
+                className="modal-close-btn"
+                aria-label="Close"
                 disabled={savingFolder}
                 onClick={() => setFolderModal(null)}
               >
                 <X size={15} />
               </button>
             </div>
-            <form onSubmit={submitFolderModal}>
-              <input
-                type="text"
-                className="folder-name-input"
-                placeholder="e.g. Best Plays, Funny Moments..."
-                value={folderNameInput}
-                autoFocus
-                maxLength={60}
-                onChange={(e) => {
-                  setFolderNameInput(e.target.value);
-                  setFolderModalError(null);
-                }}
-              />
-              {folderModalError && (
-                <div className="error-inline" style={{ marginTop: 8 }}>
-                  {folderModalError}
-                </div>
-              )}
-              <div className="modal-actions" style={{ marginTop: 14 }}>
+            <form autoComplete="off" onSubmit={submitFolderModal}>
+              <div className="modal-body">
+                <label className="modal-field-label" htmlFor="clip-folder-name-input">
+                  Folder name
+                </label>
+                <input
+                  id="clip-folder-name-input"
+                  type="text"
+                  className="folder-name-input"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="e.g. Best Plays, Funny Moments..."
+                  value={folderNameInput}
+                  autoFocus
+                  maxLength={60}
+                  onChange={(e) => {
+                    setFolderNameInput(e.target.value);
+                    setFolderModalError(null);
+                  }}
+                />
+                {folderModalError && (
+                  <div className="error-inline">{folderModalError}</div>
+                )}
+              </div>
+              <div className="modal-actions">
                 <button
                   type="button"
                   className="btn btn-secondary"
@@ -1502,7 +1527,7 @@ export const ClipsView = memo(function ClipsView({
                   className="btn btn-primary"
                   disabled={savingFolder || !folderNameInput.trim()}
                 >
-                  {folderModal.mode === "create" ? "Create" : "Rename"}
+                  {folderModal.mode === "create" ? "Create Folder" : "Save Name"}
                 </button>
               </div>
             </form>
@@ -1514,80 +1539,254 @@ export const ClipsView = memo(function ClipsView({
       {(detailsClip || loadingDetails) && (
         <div
           className="modal-backdrop"
-          onClick={(e) => {
-            e.stopPropagation();
-            setDetailsClip(null);
+          role="dialog"
+          aria-modal="true"
+          aria-label="Clip details"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              setDetailsClip(null);
+            }
           }}
         >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>Clip Details</h3>
+              <div className="modal-title-group">
+                <span className="modal-icon-badge">
+                  <Info size={15} />
+                </span>
+                <h3>Clip Details</h3>
+              </div>
               <button
                 type="button"
-                className="toast-close"
+                className="modal-close-btn"
+                aria-label="Close"
                 onClick={() => setDetailsClip(null)}
               >
                 <X size={15} />
               </button>
             </div>
-            {loadingDetails || !detailsClip ? (
-              <div className="loading-state">Loading metadata...</div>
-            ) : (
-              <div className="details-grid">
-                <div className="detail-row">
-                  <span>File</span>
-                  <strong>{detailsClip.name}</strong>
+            <div className="modal-body">
+              {loadingDetails || !detailsClip ? (
+                <div className="loading-state">Loading metadata...</div>
+              ) : (
+                <div className="details-grid">
+                  <div className="detail-row">
+                    <span>File</span>
+                    <strong>{detailsClip.name}</strong>
+                  </div>
+                  <div className="detail-row">
+                    <span>Duration</span>
+                    <strong>{formatDuration(detailsClip.duration_seconds)}</strong>
+                  </div>
+                  <div className="detail-row">
+                    <span>Size</span>
+                    <strong>{formatBytes(detailsClip.size_bytes)}</strong>
+                  </div>
+                  <div className="detail-row">
+                    <span>Created</span>
+                    <strong>{detailsClip.created_at}</strong>
+                  </div>
+                  <div className="detail-row">
+                    <span>Resolution</span>
+                    <strong>{detailsClip.resolution ?? "Unknown"}</strong>
+                  </div>
+                  <div className="detail-row">
+                    <span>Frame Rate</span>
+                    <strong>{detailsClip.fps ?? "Unknown"}</strong>
+                  </div>
+                  <div className="detail-row">
+                    <span>Video Codec</span>
+                    <strong>{detailsClip.video_codec ?? "Unknown"}</strong>
+                  </div>
+                  <div className="detail-row">
+                    <span>Audio Codec</span>
+                    <strong>{detailsClip.audio_codec ?? "None"}</strong>
+                  </div>
+                  <div className="detail-row detail-path">
+                    <span>Location</span>
+                    <code>{detailsClip.path}</code>
+                  </div>
                 </div>
-                <div className="detail-row">
-                  <span>Duration</span>
-                  <strong>{formatDuration(detailsClip.duration_seconds)}</strong>
-                </div>
-                <div className="detail-row">
-                  <span>Size</span>
-                  <strong>{formatBytes(detailsClip.size_bytes)}</strong>
-                </div>
-                <div className="detail-row">
-                  <span>Created</span>
-                  <strong>{detailsClip.created_at}</strong>
-                </div>
-                <div className="detail-row">
-                  <span>Resolution</span>
-                  <strong>{detailsClip.resolution ?? "Unknown"}</strong>
-                </div>
-                <div className="detail-row">
-                  <span>Frame Rate</span>
-                  <strong>{detailsClip.fps ?? "Unknown"}</strong>
-                </div>
-                <div className="detail-row">
-                  <span>Video Codec</span>
-                  <strong>{detailsClip.video_codec ?? "Unknown"}</strong>
-                </div>
-                <div className="detail-row">
-                  <span>Audio Codec</span>
-                  <strong>{detailsClip.audio_codec ?? "None"}</strong>
-                </div>
-                <div className="detail-row detail-path">
-                  <span>Location</span>
-                  <code>{detailsClip.path}</code>
-                </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </div>
       )}
+      {/* Delete Folder Confirmation Modal */}
+      {pendingDeleteFolder && (() => {
+        const folderItemPaths = clips
+          .filter((c) => libraryMeta.folder_items[c.path] === pendingDeleteFolder.id)
+          .map((c) => c.path);
+        const itemCount = folderItemPaths.length;
+        const willDeleteFiles = deleteFolderFiles && itemCount > 0;
+        return (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Delete folder"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) {
+                e.stopPropagation();
+                if (!deletingFolder) setPendingDeleteFolder(null);
+              }
+            }}
+          >
+            <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div className="modal-title-group">
+                  <span className="modal-icon-badge is-danger">
+                    <Trash2 size={15} />
+                  </span>
+                  <h3>Delete &ldquo;{pendingDeleteFolder.name}&rdquo;?</h3>
+                </div>
+                <button
+                  type="button"
+                  className="modal-close-btn"
+                  aria-label="Close"
+                  disabled={deletingFolder}
+                  onClick={() => setPendingDeleteFolder(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="modal-body">
+                <p className="modal-warn-text">
+                  {willDeleteFiles ? (
+                    useRecycleBin ? (
+                      <>
+                        This will delete the folder and move{" "}
+                        <strong>
+                          {itemCount} {itemCount === 1 ? "clip" : "clips"}
+                        </strong>{" "}
+                        inside it to the Recycle Bin.
+                      </>
+                    ) : (
+                      <>
+                        This will delete the folder and permanently remove{" "}
+                        <strong>
+                          {itemCount} {itemCount === 1 ? "clip" : "clips"}
+                        </strong>{" "}
+                        from disk. This action cannot be undone.
+                      </>
+                    )
+                  ) : (
+                    <>
+                      This removes the folder from your library. Any clips inside will stay in{" "}
+                      <strong>All Clips</strong>.
+                    </>
+                  )}
+                </p>
+
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={willDeleteFiles}
+                  disabled={deletingFolder || itemCount === 0}
+                  className={`modal-check-row ${willDeleteFiles ? "is-checked is-danger" : ""}`}
+                  onClick={() => setDeleteFolderFiles((v) => !v)}
+                >
+                  <span className={`modal-checkbox ${willDeleteFiles ? "is-checked is-danger" : ""}`}>
+                    {willDeleteFiles && <Check size={12} strokeWidth={3} />}
+                  </span>
+                  <span className="modal-check-text">
+                    <span className="modal-toggle-label">Delete files in folder too</span>
+                    <span className="modal-toggle-desc">
+                      {itemCount > 0
+                        ? `Also delete ${itemCount} ${itemCount === 1 ? "clip" : "clips"} inside this folder`
+                        : "This folder has no clips"}
+                    </span>
+                  </span>
+                </button>
+
+                {willDeleteFiles && (
+                  <div className="modal-toggle-row">
+                    <div>
+                      <div className="modal-toggle-label">Move to Recycle Bin</div>
+                      <div className="modal-toggle-desc">
+                        Recoverable from Windows Recycle Bin instead of permanent deletion
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={useRecycleBin}
+                      disabled={deletingFolder}
+                      className={`toggle-switch ${useRecycleBin ? "is-on" : ""}`}
+                      onClick={() => {
+                        const next = !useRecycleBin;
+                        setUseRecycleBin(next);
+                        localStorage.setItem("moment_use_recycle_bin", next ? "1" : "0");
+                      }}
+                    >
+                      <span className="toggle-thumb" />
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={deletingFolder}
+                  onClick={() => setPendingDeleteFolder(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={deletingFolder}
+                  onClick={async () => {
+                    if (deletingFolder) return;
+                    const targetFolder = pendingDeleteFolder;
+                    setDeletingFolder(true);
+                    try {
+                      if (willDeleteFiles) {
+                        await onDeleteClips(folderItemPaths, useRecycleBin);
+                      }
+                      await onDeleteFolder(targetFolder.id, targetFolder.name, willDeleteFiles);
+                      setPendingDeleteFolder(null);
+                      setDeleteFolderFiles(false);
+                    } finally {
+                      setDeletingFolder(false);
+                    }
+                  }}
+                >
+                  <Trash2 size={14} />{" "}
+                  {deletingFolder
+                    ? "Deleting..."
+                    : willDeleteFiles
+                    ? `Delete Folder & ${itemCount} ${itemCount === 1 ? "Clip" : "Clips"}`
+                    : "Delete Folder"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Delete Confirmation Warning Modal */}
       {pendingDeletePaths.length > 0 && (
         <div
           className="modal-backdrop"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!deleting) setPendingDeletePaths([]);
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm delete"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              if (!deleting) setPendingDeletePaths([]);
+            }
           }}
         >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div className="modal-title-warn">
-                <AlertCircle size={16} />
+              <div className="modal-title-group">
+                <span className="modal-icon-badge is-danger">
+                  <Trash2 size={15} />
+                </span>
                 <h3>
                   Delete{" "}
                   {pendingDeletePaths.length === 1
@@ -1598,53 +1797,65 @@ export const ClipsView = memo(function ClipsView({
               </div>
               <button
                 type="button"
-                className="toast-close"
+                className="modal-close-btn"
+                aria-label="Close"
                 disabled={deleting}
                 onClick={() => setPendingDeletePaths([])}
               >
                 <X size={15} />
               </button>
             </div>
-            <p className="modal-warn-text">
-              {useRecycleBin ? (
-                <>
-                  This will move{" "}
-                  {pendingDeletePaths.length === 1
-                    ? "this file"
-                    : `these ${pendingDeletePaths.length} files`}{" "}
-                  to the Recycle Bin.
-                </>
-              ) : (
-                <>
-                  This will permanently remove{" "}
-                  {pendingDeletePaths.length === 1
-                    ? "this file"
-                    : `these ${pendingDeletePaths.length} files`}{" "}
-                  from disk. This action cannot be undone.
-                </>
-              )}
-            </p>
-            <div className="delete-file-list">
-              {pendingDeletePaths.slice(0, 3).map((p) => (
-                <code key={p}>{p.split(/[\\/]/).pop()}</code>
-              ))}
-              {pendingDeletePaths.length > 3 && (
-                <span>+{pendingDeletePaths.length - 3} more</span>
-              )}
+            <div className="modal-body">
+              <p className="modal-warn-text">
+                {useRecycleBin ? (
+                  <>
+                    This will move{" "}
+                    {pendingDeletePaths.length === 1
+                      ? "this file"
+                      : `these ${pendingDeletePaths.length} files`}{" "}
+                    to the Recycle Bin.
+                  </>
+                ) : (
+                  <>
+                    This will permanently remove{" "}
+                    {pendingDeletePaths.length === 1
+                      ? "this file"
+                      : `these ${pendingDeletePaths.length} files`}{" "}
+                    from disk. This action cannot be undone.
+                  </>
+                )}
+              </p>
+              <div className="delete-file-list">
+                {pendingDeletePaths.slice(0, 3).map((p) => (
+                  <code key={p}>{p.split(/[\\/]/).pop()}</code>
+                ))}
+                {pendingDeletePaths.length > 3 && (
+                  <span>+{pendingDeletePaths.length - 3} more</span>
+                )}
+              </div>
+              <div className="modal-toggle-row">
+                <div>
+                  <div className="modal-toggle-label">Move to Recycle Bin</div>
+                  <div className="modal-toggle-desc">
+                    Recoverable from Windows Recycle Bin instead of permanent deletion
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={useRecycleBin}
+                  disabled={deleting}
+                  className={`toggle-switch ${useRecycleBin ? "is-on" : ""}`}
+                  onClick={() => {
+                    const next = !useRecycleBin;
+                    setUseRecycleBin(next);
+                    localStorage.setItem("moment_use_recycle_bin", next ? "1" : "0");
+                  }}
+                >
+                  <span className="toggle-thumb" />
+                </button>
+              </div>
             </div>
-            <label className="delete-recycle-option">
-              <input
-                type="checkbox"
-                checked={useRecycleBin}
-                disabled={deleting}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setUseRecycleBin(next);
-                  localStorage.setItem("moment_use_recycle_bin", next ? "1" : "0");
-                }}
-              />
-              <span>Use recycle bin</span>
-            </label>
             <div className="modal-actions">
               <button
                 type="button"

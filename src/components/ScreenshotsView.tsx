@@ -1,7 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
-  AlertCircle,
   Camera,
   Check,
   ChevronLeft,
@@ -44,7 +43,7 @@ interface ScreenshotsViewProps {
   onToggleFavorite: (paths: string[], favorite: boolean) => Promise<void>;
   onCreateFolder: (name: string) => Promise<void>;
   onRenameFolder: (folderId: string, name: string) => Promise<void>;
-  onDeleteFolder: (folderId: string, folderName: string) => Promise<void>;
+  onDeleteFolder: (folderId: string, folderName: string, filesDeleted?: boolean) => Promise<void>;
   onAssignToFolder: (
     paths: string[],
     folderId: string | null,
@@ -112,6 +111,9 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   const [folderNameInput, setFolderNameInput] = useState("");
   const [folderModalError, setFolderModalError] = useState<string | null>(null);
   const [savingFolder, setSavingFolder] = useState(false);
+  const [pendingDeleteFolder, setPendingDeleteFolder] = useState<LibraryFolder | null>(null);
+  const [deleteFolderFiles, setDeleteFolderFiles] = useState(false);
+  const [deletingFolder, setDeletingFolder] = useState(false);
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
 
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
@@ -300,11 +302,21 @@ export const ScreenshotsView = memo(function ScreenshotsView({
         setViewingShot(null);
         setDetailsShot(null);
         setPendingDeletePaths([]);
+        if (!deletingFolder) setPendingDeleteFolder(null);
         setSelectedPaths(new Set());
         return;
       }
 
-      if (isTyping || editingShot || detailsShot || folderModal || pendingDeletePaths.length > 0) return;
+      if (
+        isTyping ||
+        editingShot ||
+        detailsShot ||
+        folderModal ||
+        pendingDeletePaths.length > 0 ||
+        Boolean(pendingDeleteFolder)
+      ) {
+        return;
+      }
 
       // Lightbox arrow navigation (Right = next item / older screenshot, Left = newer)
       if (viewingShot) {
@@ -396,6 +408,8 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     selectedPaths,
     folderModal,
     pendingDeletePaths.length,
+    pendingDeleteFolder,
+    deletingFolder,
   ]);
 
   const handleCardClick = (
@@ -1020,7 +1034,8 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                 onClick={() => {
                   const f = contextMenu.folder;
                   closeContextMenu();
-                  onDeleteFolder(f.id, f.name);
+                  setDeleteFolderFiles(false);
+                  setPendingDeleteFolder(f);
                 }}
               >
                 <Trash2 size={14} />
@@ -1206,44 +1221,61 @@ export const ScreenshotsView = memo(function ScreenshotsView({
       {folderModal && (
         <div
           className="modal-backdrop"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!savingFolder) setFolderModal(null);
+          role="dialog"
+          aria-modal="true"
+          aria-label={folderModal.mode === "create" ? "Create folder" : "Rename folder"}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              if (!savingFolder) setFolderModal(null);
+            }
           }}
         >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>
-                {folderModal.mode === "create" ? "Create Folder" : "Rename Folder"}
-              </h3>
+              <div className="modal-title-group">
+                <span className="modal-icon-badge">
+                  <FolderPlus size={15} />
+                </span>
+                <h3>
+                  {folderModal.mode === "create" ? "Create Folder" : "Rename Folder"}
+                </h3>
+              </div>
               <button
                 type="button"
-                className="toast-close"
+                className="modal-close-btn"
+                aria-label="Close"
                 disabled={savingFolder}
                 onClick={() => setFolderModal(null)}
               >
                 <X size={15} />
               </button>
             </div>
-            <form onSubmit={submitFolderModal}>
-              <input
-                type="text"
-                className="folder-name-input"
-                placeholder="e.g. Wallpapers, Memes, UI Bugs..."
-                value={folderNameInput}
-                autoFocus
-                maxLength={60}
-                onChange={(e) => {
-                  setFolderNameInput(e.target.value);
-                  setFolderModalError(null);
-                }}
-              />
-              {folderModalError && (
-                <div className="error-inline" style={{ marginTop: 8 }}>
-                  {folderModalError}
-                </div>
-              )}
-              <div className="modal-actions" style={{ marginTop: 14 }}>
+            <form autoComplete="off" onSubmit={submitFolderModal}>
+              <div className="modal-body">
+                <label className="modal-field-label" htmlFor="shot-folder-name-input">
+                  Folder name
+                </label>
+                <input
+                  id="shot-folder-name-input"
+                  type="text"
+                  className="folder-name-input"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="e.g. Wallpapers, Memes, UI Bugs..."
+                  value={folderNameInput}
+                  autoFocus
+                  maxLength={60}
+                  onChange={(e) => {
+                    setFolderNameInput(e.target.value);
+                    setFolderModalError(null);
+                  }}
+                />
+                {folderModalError && (
+                  <div className="error-inline">{folderModalError}</div>
+                )}
+              </div>
+              <div className="modal-actions">
                 <button
                   type="button"
                   className="btn btn-secondary"
@@ -1257,7 +1289,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                   className="btn btn-primary"
                   disabled={savingFolder || !folderNameInput.trim()}
                 >
-                  {folderModal.mode === "create" ? "Create" : "Rename"}
+                  {folderModal.mode === "create" ? "Create Folder" : "Save Name"}
                 </button>
               </div>
             </form>
@@ -1269,18 +1301,23 @@ export const ScreenshotsView = memo(function ScreenshotsView({
       {viewingShot && (
         <div
           className="modal-backdrop"
-          onClick={(e) => {
-            e.stopPropagation();
-            setViewingShot(null);
+          role="dialog"
+          aria-modal="true"
+          aria-label={viewingShot.name}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              setViewingShot(null);
+            }
           }}
         >
           <div
             className="modal-card screenshot-lightbox-card"
-            onClick={(e) => e.stopPropagation()}
+            onMouseDown={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
-              <div>
-                <h3 style={{ margin: 0 }}>{viewingShot.name}</h3>
+              <div className="modal-heading-stack">
+                <h3>{viewingShot.name}</h3>
                 <span className="library-count">
                   {viewingIdx >= 0 && visibleShots.length > 1 && (
                     <>
@@ -1333,45 +1370,48 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                 </button>
                 <button
                   type="button"
-                  className="toast-close"
+                  className="modal-close-btn"
+                  aria-label="Close"
                   onClick={() => setViewingShot(null)}
                 >
                   <X size={15} />
                 </button>
               </div>
             </div>
-            <div className="screenshot-lightbox-img-wrap">
-              {visibleShots.length > 1 && viewingIdx > 0 && (
-                <button
-                  type="button"
-                  className="lightbox-nav-btn lightbox-nav-prev"
-                  data-tooltip="Newer screenshot"
-                  data-tooltip-kbd="Left Arrow"
-                  data-tooltip-pos="right"
-                  onClick={() => stepViewingShot(-1)}
-                >
-                  <ChevronLeft size={20} />
-                </button>
-              )}
-              <img
-                src={`${convertFileSrc(viewingShot.path)}?v=${imgCacheBust}`}
-                alt={viewingShot.name}
-                className="screenshot-lightbox-img"
-              />
-              {visibleShots.length > 1 &&
-                viewingIdx >= 0 &&
-                viewingIdx < visibleShots.length - 1 && (
+            <div className="modal-body modal-body-lightbox">
+              <div className="screenshot-lightbox-img-wrap">
+                {visibleShots.length > 1 && viewingIdx > 0 && (
                   <button
                     type="button"
-                    className="lightbox-nav-btn lightbox-nav-next"
-                    data-tooltip="Previous screenshot"
-                    data-tooltip-kbd="Right Arrow"
-                    data-tooltip-pos="left"
-                    onClick={() => stepViewingShot(1)}
+                    className="lightbox-nav-btn lightbox-nav-prev"
+                    data-tooltip="Newer screenshot"
+                    data-tooltip-kbd="Left Arrow"
+                    data-tooltip-pos="right"
+                    onClick={() => stepViewingShot(-1)}
                   >
-                    <ChevronRight size={20} />
+                    <ChevronLeft size={20} />
                   </button>
                 )}
+                <img
+                  src={`${convertFileSrc(viewingShot.path)}?v=${imgCacheBust}`}
+                  alt={viewingShot.name}
+                  className="screenshot-lightbox-img"
+                />
+                {visibleShots.length > 1 &&
+                  viewingIdx >= 0 &&
+                  viewingIdx < visibleShots.length - 1 && (
+                    <button
+                      type="button"
+                      className="lightbox-nav-btn lightbox-nav-next"
+                      data-tooltip="Previous screenshot"
+                      data-tooltip-kbd="Right Arrow"
+                      data-tooltip-pos="left"
+                      onClick={() => stepViewingShot(1)}
+                    >
+                      <ChevronRight size={20} />
+                    </button>
+                  )}
+              </div>
             </div>
           </div>
         </div>
@@ -1381,83 +1421,257 @@ export const ScreenshotsView = memo(function ScreenshotsView({
       {detailsShot && (
         <div
           className="modal-backdrop"
-          onClick={(e) => {
-            e.stopPropagation();
-            setDetailsShot(null);
+          role="dialog"
+          aria-modal="true"
+          aria-label="Screenshot details"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              setDetailsShot(null);
+            }
           }}
         >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>Screenshot Details</h3>
+              <div className="modal-title-group">
+                <span className="modal-icon-badge">
+                  <Info size={15} />
+                </span>
+                <h3>Screenshot Details</h3>
+              </div>
               <button
                 type="button"
-                className="toast-close"
+                className="modal-close-btn"
+                aria-label="Close"
                 onClick={() => setDetailsShot(null)}
               >
                 <X size={15} />
               </button>
             </div>
-            <div className="details-grid">
-              <div className="detail-row">
-                <span>File</span>
-                <strong>{detailsShot.name}</strong>
-              </div>
-              <div className="detail-row">
-                <span>Resolution</span>
-                <strong>
-                  {detailsShot.width > 0 && detailsShot.height > 0
-                    ? `${detailsShot.width} × ${detailsShot.height}`
-                    : "Unknown"}
-                </strong>
-              </div>
-              {detailsShot.width > 0 && detailsShot.height > 0 && (
+            <div className="modal-body">
+              <div className="details-grid">
                 <div className="detail-row">
-                  <span>Aspect Ratio</span>
+                  <span>File</span>
+                  <strong>{detailsShot.name}</strong>
+                </div>
+                <div className="detail-row">
+                  <span>Resolution</span>
                   <strong>
-                    {(() => {
-                      const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
-                      const g = gcd(detailsShot.width, detailsShot.height);
-                      return `${detailsShot.width / g}:${detailsShot.height / g}`;
-                    })()}
+                    {detailsShot.width > 0 && detailsShot.height > 0
+                      ? `${detailsShot.width} × ${detailsShot.height}`
+                      : "Unknown"}
                   </strong>
                 </div>
-              )}
-              <div className="detail-row">
-                <span>Format</span>
-                <strong>
-                  {(detailsShot.name.split(".").pop() || "Unknown").toUpperCase()}
-                </strong>
-              </div>
-              <div className="detail-row">
-                <span>Size</span>
-                <strong>{formatBytes(detailsShot.size_bytes)}</strong>
-              </div>
-              <div className="detail-row">
-                <span>Created</span>
-                <strong>{detailsShot.created_at}</strong>
-              </div>
-              <div className="detail-row detail-path">
-                <span>Location</span>
-                <code>{detailsShot.path}</code>
+                {detailsShot.width > 0 && detailsShot.height > 0 && (
+                  <div className="detail-row">
+                    <span>Aspect Ratio</span>
+                    <strong>
+                      {(() => {
+                        const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+                        const g = gcd(detailsShot.width, detailsShot.height);
+                        return `${detailsShot.width / g}:${detailsShot.height / g}`;
+                      })()}
+                    </strong>
+                  </div>
+                )}
+                <div className="detail-row">
+                  <span>Format</span>
+                  <strong>
+                    {(detailsShot.name.split(".").pop() || "Unknown").toUpperCase()}
+                  </strong>
+                </div>
+                <div className="detail-row">
+                  <span>Size</span>
+                  <strong>{formatBytes(detailsShot.size_bytes)}</strong>
+                </div>
+                <div className="detail-row">
+                  <span>Created</span>
+                  <strong>{detailsShot.created_at}</strong>
+                </div>
+                <div className="detail-row detail-path">
+                  <span>Location</span>
+                  <code>{detailsShot.path}</code>
+                </div>
               </div>
             </div>
           </div>
         </div>
       )}
 
+      {/* Delete Folder Confirmation Modal */}
+      {pendingDeleteFolder && (() => {
+        const folderItemPaths = screenshots
+          .filter((s) => libraryMeta.folder_items[s.path] === pendingDeleteFolder.id)
+          .map((s) => s.path);
+        const itemCount = folderItemPaths.length;
+        const willDeleteFiles = deleteFolderFiles && itemCount > 0;
+        return (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Delete folder"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) {
+                e.stopPropagation();
+                if (!deletingFolder) setPendingDeleteFolder(null);
+              }
+            }}
+          >
+            <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div className="modal-title-group">
+                  <span className="modal-icon-badge is-danger">
+                    <Trash2 size={15} />
+                  </span>
+                  <h3>Delete &ldquo;{pendingDeleteFolder.name}&rdquo;?</h3>
+                </div>
+                <button
+                  type="button"
+                  className="modal-close-btn"
+                  aria-label="Close"
+                  disabled={deletingFolder}
+                  onClick={() => setPendingDeleteFolder(null)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+              <div className="modal-body">
+                <p className="modal-warn-text">
+                  {willDeleteFiles ? (
+                    useRecycleBin ? (
+                      <>
+                        This will delete the folder and move{" "}
+                        <strong>
+                          {itemCount} {itemCount === 1 ? "screenshot" : "screenshots"}
+                        </strong>{" "}
+                        inside it to the Recycle Bin.
+                      </>
+                    ) : (
+                      <>
+                        This will delete the folder and permanently remove{" "}
+                        <strong>
+                          {itemCount} {itemCount === 1 ? "screenshot" : "screenshots"}
+                        </strong>{" "}
+                        from disk. This action cannot be undone.
+                      </>
+                    )
+                  ) : (
+                    <>
+                      This removes the folder from your library. Any screenshots inside will stay in{" "}
+                      <strong>All Screenshots</strong>.
+                    </>
+                  )}
+                </p>
+
+                <button
+                  type="button"
+                  role="checkbox"
+                  aria-checked={willDeleteFiles}
+                  disabled={deletingFolder || itemCount === 0}
+                  className={`modal-check-row ${willDeleteFiles ? "is-checked is-danger" : ""}`}
+                  onClick={() => setDeleteFolderFiles((v) => !v)}
+                >
+                  <span className={`modal-checkbox ${willDeleteFiles ? "is-checked is-danger" : ""}`}>
+                    {willDeleteFiles && <Check size={12} strokeWidth={3} />}
+                  </span>
+                  <span className="modal-check-text">
+                    <span className="modal-toggle-label">Delete files in folder too</span>
+                    <span className="modal-toggle-desc">
+                      {itemCount > 0
+                        ? `Also delete ${itemCount} ${itemCount === 1 ? "screenshot" : "screenshots"} inside this folder`
+                        : "This folder has no screenshots"}
+                    </span>
+                  </span>
+                </button>
+
+                {willDeleteFiles && (
+                  <div className="modal-toggle-row">
+                    <div>
+                      <div className="modal-toggle-label">Move to Recycle Bin</div>
+                      <div className="modal-toggle-desc">
+                        Recoverable from Windows Recycle Bin instead of permanent deletion
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={useRecycleBin}
+                      disabled={deletingFolder}
+                      className={`toggle-switch ${useRecycleBin ? "is-on" : ""}`}
+                      onClick={() => {
+                        const next = !useRecycleBin;
+                        setUseRecycleBin(next);
+                        localStorage.setItem("moment_use_recycle_bin", next ? "1" : "0");
+                      }}
+                    >
+                      <span className="toggle-thumb" />
+                    </button>
+                  </div>
+                )}
+              </div>
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={deletingFolder}
+                  onClick={() => setPendingDeleteFolder(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={deletingFolder}
+                  onClick={async () => {
+                    if (deletingFolder) return;
+                    const targetFolder = pendingDeleteFolder;
+                    setDeletingFolder(true);
+                    try {
+                      if (willDeleteFiles) {
+                        await onDeleteScreenshots(folderItemPaths, useRecycleBin);
+                      }
+                      await onDeleteFolder(targetFolder.id, targetFolder.name, willDeleteFiles);
+                      setPendingDeleteFolder(null);
+                      setDeleteFolderFiles(false);
+                    } finally {
+                      setDeletingFolder(false);
+                    }
+                  }}
+                >
+                  <Trash2 size={14} />{" "}
+                  {deletingFolder
+                    ? "Deleting..."
+                    : willDeleteFiles
+                    ? `Delete Folder & ${itemCount} ${itemCount === 1 ? "File" : "Files"}`
+                    : "Delete Folder"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Delete Confirmation Warning Modal */}
       {pendingDeletePaths.length > 0 && (
         <div
           className="modal-backdrop"
-          onClick={(e) => {
-            e.stopPropagation();
-            if (!deleting) setPendingDeletePaths([]);
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm delete"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              e.stopPropagation();
+              if (!deleting) setPendingDeletePaths([]);
+            }
           }}
         >
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-card" onMouseDown={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div className="modal-title-warn">
-                <AlertCircle size={16} />
+              <div className="modal-title-group">
+                <span className="modal-icon-badge is-danger">
+                  <Trash2 size={15} />
+                </span>
                 <h3>
                   Delete{" "}
                   {pendingDeletePaths.length === 1
@@ -1468,53 +1682,65 @@ export const ScreenshotsView = memo(function ScreenshotsView({
               </div>
               <button
                 type="button"
-                className="toast-close"
+                className="modal-close-btn"
+                aria-label="Close"
                 disabled={deleting}
                 onClick={() => setPendingDeletePaths([])}
               >
                 <X size={15} />
               </button>
             </div>
-            <p className="modal-warn-text">
-              {useRecycleBin ? (
-                <>
-                  This will move{" "}
-                  {pendingDeletePaths.length === 1
-                    ? "this file"
-                    : `these ${pendingDeletePaths.length} files`}{" "}
-                  to the Recycle Bin.
-                </>
-              ) : (
-                <>
-                  This will permanently remove{" "}
-                  {pendingDeletePaths.length === 1
-                    ? "this file"
-                    : `these ${pendingDeletePaths.length} files`}{" "}
-                  from disk. This action cannot be undone.
-                </>
-              )}
-            </p>
-            <div className="delete-file-list">
-              {pendingDeletePaths.slice(0, 3).map((p) => (
-                <code key={p}>{p.split(/[\\/]/).pop()}</code>
-              ))}
-              {pendingDeletePaths.length > 3 && (
-                <span>+{pendingDeletePaths.length - 3} more</span>
-              )}
+            <div className="modal-body">
+              <p className="modal-warn-text">
+                {useRecycleBin ? (
+                  <>
+                    This will move{" "}
+                    {pendingDeletePaths.length === 1
+                      ? "this file"
+                      : `these ${pendingDeletePaths.length} files`}{" "}
+                    to the Recycle Bin.
+                  </>
+                ) : (
+                  <>
+                    This will permanently remove{" "}
+                    {pendingDeletePaths.length === 1
+                      ? "this file"
+                      : `these ${pendingDeletePaths.length} files`}{" "}
+                    from disk. This action cannot be undone.
+                  </>
+                )}
+              </p>
+              <div className="delete-file-list">
+                {pendingDeletePaths.slice(0, 3).map((p) => (
+                  <code key={p}>{p.split(/[\\/]/).pop()}</code>
+                ))}
+                {pendingDeletePaths.length > 3 && (
+                  <span>+{pendingDeletePaths.length - 3} more</span>
+                )}
+              </div>
+              <div className="modal-toggle-row">
+                <div>
+                  <div className="modal-toggle-label">Move to Recycle Bin</div>
+                  <div className="modal-toggle-desc">
+                    Recoverable from Windows Recycle Bin instead of permanent deletion
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={useRecycleBin}
+                  disabled={deleting}
+                  className={`toggle-switch ${useRecycleBin ? "is-on" : ""}`}
+                  onClick={() => {
+                    const next = !useRecycleBin;
+                    setUseRecycleBin(next);
+                    localStorage.setItem("moment_use_recycle_bin", next ? "1" : "0");
+                  }}
+                >
+                  <span className="toggle-thumb" />
+                </button>
+              </div>
             </div>
-            <label className="delete-recycle-option">
-              <input
-                type="checkbox"
-                checked={useRecycleBin}
-                disabled={deleting}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setUseRecycleBin(next);
-                  localStorage.setItem("moment_use_recycle_bin", next ? "1" : "0");
-                }}
-              />
-              <span>Use recycle bin</span>
-            </label>
             <div className="modal-actions">
               <button
                 type="button"

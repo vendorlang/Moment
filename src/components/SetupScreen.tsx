@@ -281,9 +281,11 @@ export function SetupScreen({
         )}
 
         {showCustomPath && (
-          <form className="custom-path-form" onSubmit={handleApplyPath}>
+          <form className="custom-path-form" autoComplete="off" onSubmit={handleApplyPath}>
             <input
               type="text"
+              autoComplete="off"
+              spellCheck={false}
               value={customPath}
               onChange={(e) => setCustomPath(e.target.value)}
               placeholder="C:\path\to\tools\bin"

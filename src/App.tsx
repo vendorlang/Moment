@@ -2053,11 +2053,17 @@ function MainApp() {
   );
 
   const handleDeleteFolder = useCallback(
-    async (folderId: string, folderName: string) => {
+    async (folderId: string, folderName: string, filesDeleted = false) => {
       try {
         const updated = await invoke<LibraryMeta>("delete_library_folder", { folderId });
         setLibraryMeta(updated);
-        pushToast("Folder deleted", `${folderName} removed (files kept)`, "default", undefined, "folder");
+        pushToast(
+          "Folder deleted",
+          filesDeleted ? `${folderName} removed` : `${folderName} removed (files kept)`,
+          "default",
+          undefined,
+          "folder"
+        );
       } catch (err) {
         pushToast("Delete folder failed", String(err), "error");
       }
@@ -2442,46 +2448,56 @@ function MainApp() {
     confirmExitOpen && (
       <div
         className="modal-backdrop"
-        onClick={(e) => {
-          e.stopPropagation();
-          setConfirmExitOpen(false);
+        role="dialog"
+        aria-modal="true"
+        aria-label="Confirm exit"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            e.stopPropagation();
+            setConfirmExitOpen(false);
+          }
         }}
       >
-        <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-card modal-card-wide" onMouseDown={(e) => e.stopPropagation()}>
           <div className="modal-header">
-            <div className="modal-title-warn">
-              <AlertCircle size={16} />
-              <h3>Are you sure you want to exit?</h3>
+            <div className="modal-title-group">
+              <span className="modal-icon-badge is-danger">
+                <AlertCircle size={15} />
+              </span>
+              <h3>Exit Moment?</h3>
             </div>
             <button
               type="button"
-              className="toast-close"
+              className="modal-close-btn"
+              aria-label="Close"
               onClick={() => setConfirmExitOpen(false)}
             >
               <X size={15} />
             </button>
           </div>
-          <p className="modal-warn-text">
-            Closing Moment completely will stop background clipping and recording, so you won&apos;t be able to clip or use global shortcuts until you reopen it.
-          </p>
+          <div className="modal-body">
+            <p className="modal-warn-text">
+              Closing Moment completely will stop background clipping and recording, so you won&apos;t be able to clip or use global shortcuts until you reopen it.
+            </p>
+          </div>
           <div className="modal-actions">
             <button
               type="button"
-              className="btn btn-secondary"
-              onClick={() => setConfirmExitOpen(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary"
+              className="btn btn-ghost modal-action-left"
               onClick={async () => {
                 await handleChangeStartup(startWithWindows, startMinimized, true);
                 setConfirmExitOpen(false);
                 appWindow.close();
               }}
             >
-              Enable Minimize to Tray
+              Minimize to Tray Instead
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setConfirmExitOpen(false)}
+            >
+              Cancel
             </button>
             <button
               type="button"
@@ -2560,45 +2576,57 @@ function MainApp() {
     availableUpdate && (
       <div
         className="modal-backdrop"
-        onClick={(e) => {
-          e.stopPropagation();
-          if (!installingUpdate) setUpdateModalOpen(false);
+        role="dialog"
+        aria-modal="true"
+        aria-label="Update available"
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) {
+            e.stopPropagation();
+            if (!installingUpdate) setUpdateModalOpen(false);
+          }
         }}
       >
         <div
           className="modal-card update-modal-card"
-          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
         >
           <div className="modal-header">
-            <div className="modal-title-update">
-              <Download size={16} />
-              <h3>Update Available</h3>
-              <span className="update-version-badge">
-                v{availableUpdate.currentVersion} → {availableUpdate.latestVersion}
+            <div className="modal-title-group">
+              <span className="modal-icon-badge">
+                <Download size={15} />
               </span>
+              <div className="modal-title-update">
+                <h3>Update Available</h3>
+                <span className="update-version-badge">
+                  v{availableUpdate.currentVersion} → {availableUpdate.latestVersion}
+                </span>
+              </div>
             </div>
             <button
               type="button"
-              className="toast-close"
+              className="modal-close-btn"
+              aria-label="Close"
               disabled={installingUpdate}
               onClick={() => setUpdateModalOpen(false)}
             >
               <X size={15} />
             </button>
           </div>
-          <p className="modal-warn-text">
-            A new version of Moment is available. Would you like to download and install it silently now, or save it for later?
-          </p>
-          {availableUpdate.notes && (
-            <div className="release-notes-box">
-              {renderReleaseNotes(availableUpdate.notes)}
-            </div>
-          )}
-          {updateInstallError && (
-            <div className="error-inline" style={{ marginTop: 10 }}>
-              <span>{updateInstallError}</span>
-            </div>
-          )}
+          <div className="modal-body">
+            <p className="modal-warn-text">
+              A new version of Moment is ready to download and install silently.
+            </p>
+            {availableUpdate.notes && (
+              <div className="release-notes-box">
+                {renderReleaseNotes(availableUpdate.notes)}
+              </div>
+            )}
+            {updateInstallError && (
+              <div className="error-inline">
+                <span>{updateInstallError}</span>
+              </div>
+            )}
+          </div>
           <div className="modal-actions">
             <button
               type="button"
@@ -2606,7 +2634,7 @@ function MainApp() {
               disabled={installingUpdate}
               onClick={() => setUpdateModalOpen(false)}
             >
-              Save for Later
+              Later
             </button>
             <button
               type="button"
@@ -2626,29 +2654,39 @@ function MainApp() {
     whatsNew && (
       <div
         className="modal-backdrop"
-        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="What's new"
+        onMouseDown={(e) => e.stopPropagation()}
       >
         <div
           className="modal-card update-modal-card"
-          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
         >
           <div className="modal-header">
-            <div className="modal-title-update">
-              <Sparkles size={16} />
-              <h3>Updated to Moment {whatsNew.version}</h3>
+            <div className="modal-title-group">
+              <span className="modal-icon-badge">
+                <Sparkles size={15} />
+              </span>
+              <div className="modal-title-update">
+                <h3>Updated to Moment</h3>
+                <span className="update-version-badge">{whatsNew.version}</span>
+              </div>
             </div>
           </div>
-          <p className="modal-warn-text">
-            Moment has been updated. Here&apos;s what&apos;s new in {whatsNew.version}:
-          </p>
-          <div className="release-notes-box">
-            {whatsNew.notes ? (
-              renderReleaseNotes(whatsNew.notes)
-            ) : (
-              <p className="release-notes-para">
-                Bug fixes, stability improvements, and performance optimizations.
-              </p>
-            )}
+          <div className="modal-body">
+            <p className="modal-warn-text">
+              Moment has been updated. Here&apos;s what&apos;s new in {whatsNew.version}:
+            </p>
+            <div className="release-notes-box">
+              {whatsNew.notes ? (
+                renderReleaseNotes(whatsNew.notes)
+              ) : (
+                <p className="release-notes-para">
+                  Bug fixes, stability improvements, and performance optimizations.
+                </p>
+              )}
+            </div>
           </div>
           <div className="modal-actions">
             <button

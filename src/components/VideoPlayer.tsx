@@ -1512,6 +1512,7 @@ export function VideoPlayer({
                     <input
                       type="text"
                       className="fx-text-input"
+                      autoComplete="off"
                       value={captionText}
                       maxLength={140}
                       placeholder="Add overlay text..."

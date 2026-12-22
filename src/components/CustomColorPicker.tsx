@@ -208,6 +208,7 @@ export function CustomColorPicker({
             <input
               type="text"
               className="ccp-hex-input"
+              autoComplete="off"
               value={hexDraft}
               maxLength={7}
               spellCheck={false}
