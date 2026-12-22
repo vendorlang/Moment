@@ -27,6 +27,7 @@ import type {
   ScreenshotItem,
 } from "../types";
 import { useMarqueeSelection } from "../hooks/useMarqueeSelection";
+import { useVisibleGridPaths } from "../hooks/useViewportVisibility";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
 import {
   useClampedMenuRef,
@@ -38,6 +39,7 @@ import { ImageEditor } from "./ImageEditor";
 interface ScreenshotsViewProps {
   report: EnvironmentReport | null;
   screenshots: ScreenshotItem[];
+  totalScreenshotsCaptured?: number;
   libraryMeta: LibraryMeta;
   onToggleFavorite: (paths: string[], favorite: boolean) => Promise<void>;
   onCreateFolder: (name: string) => Promise<void>;
@@ -85,6 +87,7 @@ function formatBytes(bytes: number): string {
 export const ScreenshotsView = memo(function ScreenshotsView({
   report,
   screenshots,
+  totalScreenshotsCaptured = 0,
   libraryMeta,
   onToggleFavorite,
   onCreateFolder,
@@ -204,18 +207,27 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     () => visibleShots.slice(0, renderCount),
     [visibleShots, renderCount]
   );
+  const renderedShotPaths = useMemo(
+    () => renderedShots.map((s) => s.path),
+    [renderedShots]
+  );
+  const inViewShotPaths = useVisibleGridPaths(gridRef, renderedShotPaths);
   const hasMoreShots = renderCount < visibleShots.length;
 
-  // Hydrate thumbnails & dimensions strictly for the currently rendered batch
+  // Hydrate thumbnails & dimensions strictly for cards currently near the viewport
   useEffect(() => {
     if (!onRequestScreenshotPreviews || renderedShots.length === 0) return;
     const needed = renderedShots
-      .filter((s) => !s.thumbnail_path || s.width === 0 || s.height === 0)
+      .filter(
+        (s) =>
+          inViewShotPaths.has(s.path) &&
+          (!s.thumbnail_path || s.width === 0 || s.height === 0)
+      )
       .map((s) => s.path);
     if (needed.length > 0) {
       onRequestScreenshotPreviews(needed);
     }
-  }, [renderedShots, onRequestScreenshotPreviews]);
+  }, [renderedShots, inViewShotPaths, onRequestScreenshotPreviews]);
 
   // Progressive infinite scroll: load the next batch smoothly before hitting the bottom
   useEffect(() => {
@@ -628,6 +640,14 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                   </code>
                 </>
               )}
+              {Math.max(screenshots.length, totalScreenshotsCaptured) > 0 && (
+                <>
+                  {" "}
+                  •{" "}
+                  {Math.max(screenshots.length, totalScreenshotsCaptured).toLocaleString()} captured
+                  total
+                </>
+              )}
             </span>
           </div>
           <div className="library-actions">
@@ -804,8 +824,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                 <Camera size={32} />
                 <h3>No screenshots yet</h3>
                 <p>
-                  Capture a screenshot from the Home page or with your global shortcut
-                  to save it to your library.
+                  Capture a screenshot with your global shortcut to save it to your library.
                 </p>
               </>
             )}
@@ -816,6 +835,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
             {renderedShots.map((shot, idx) => {
               const isSelected = selectedPaths.has(shot.path);
               const isFav = favoriteSet.has(shot.path);
+              const isInView = inViewShotPaths.has(shot.path);
               const assignedFolderId = libraryMeta.folder_items[shot.path];
               const assignedFolder = assignedFolderId ? folderById.get(assignedFolderId) : undefined;
               return (
@@ -840,7 +860,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                   onContextMenu={(e) => handleCardContextMenu(e, shot, idx)}
                 >
                   <div className="clip-thumb">
-                    {shot.thumbnail_path ? (
+                    {isInView && shot.thumbnail_path ? (
                       <img
                         src={`${convertFileSrc(shot.thumbnail_path)}?v=${imgCacheBust}`}
                         alt={shot.name}

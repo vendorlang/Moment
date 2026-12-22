@@ -564,11 +564,7 @@ fn get_startup_settings() -> StartupSettings {
     StartupSettings {
         start_with_windows: cfg.start_with_windows,
         start_minimized: cfg.start_minimized,
-        minimize_to_tray_on_exit: if cfg!(debug_assertions) {
-            false
-        } else {
-            cfg.minimize_to_tray_on_exit
-        },
+        minimize_to_tray_on_exit: cfg.minimize_to_tray_on_exit,
     }
 }
 
@@ -582,19 +578,12 @@ fn set_startup_settings(
     apply_windows_autostart(start_with_windows)?;
     cfg.start_with_windows = start_with_windows;
     cfg.start_minimized = start_minimized;
-    // In Debug builds, never allow Minimize to Tray on Exit to be enabled (and keep
-    // any saved Release preference in config.json untouched).
-    let effective_minimize = if cfg!(debug_assertions) {
-        false
-    } else {
-        cfg.minimize_to_tray_on_exit = minimize_to_tray_on_exit;
-        minimize_to_tray_on_exit
-    };
+    cfg.minimize_to_tray_on_exit = minimize_to_tray_on_exit;
     save_config(&cfg)?;
     Ok(StartupSettings {
         start_with_windows,
         start_minimized,
-        minimize_to_tray_on_exit: effective_minimize,
+        minimize_to_tray_on_exit,
     })
 }
 
@@ -620,7 +609,6 @@ pub fn sync_asset_protocol_scope(app: &AppHandle) {
 }
 
 fn graceful_shutdown(app: &AppHandle) {
-    profile::flush_usage_time();
     screenshots::clear_frozen_capture();
     let state = app.state::<RecorderState>();
     let _ = stop_recording_inner(&state);
@@ -1188,11 +1176,7 @@ fn build_factory_reset_result(
         notification_filters: cfg.notification_filters,
         start_with_windows: cfg.start_with_windows,
         start_minimized: cfg.start_minimized,
-        minimize_to_tray_on_exit: if cfg!(debug_assertions) {
-            false
-        } else {
-            cfg.minimize_to_tray_on_exit
-        },
+        minimize_to_tray_on_exit: cfg.minimize_to_tray_on_exit,
         clip_sound: cfg.clip_sound,
         clip_sound_enabled: cfg.clip_sound_enabled,
         custom_sound_path: cfg.custom_sound_path,
@@ -3270,8 +3254,9 @@ pub fn run() {
         .manage(RecorderState::default())
         .setup(|app| {
             sound::ensure_builtin_sounds();
-            overlay::prewarm_overlay(app.handle());
-            screenshots::prewarm_screenshot_overlay(app.handle());
+            // Do NOT prewarm secondary WebView2 windows (overlay / screenshot-overlay) at startup:
+            // each prewarmed window spawns an extra ~60-120MB Chromium renderer process + GPU buffers.
+            // Both create lazily on first use and auto-destroy after idle.
             spawn_session_lock_watcher(app.handle().clone());
             let cfg = load_config();
             if cfg.start_with_windows {
@@ -3335,7 +3320,6 @@ pub fn run() {
             }
 
             sync_asset_protocol_scope(app.handle());
-            profile::start_usage_tracker();
             std::thread::spawn(|| {
                 clips::cleanup_orphan_caches();
             });
@@ -3345,7 +3329,7 @@ pub fn run() {
                 if cfg.start_minimized {
                     let app_suspend = app.handle().clone();
                     std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(2500));
+                        std::thread::sleep(std::time::Duration::from_millis(800));
                         let app_main = app_suspend.clone();
                         let _ = app_suspend.run_on_main_thread(move || {
                             if let Some(win) = app_main.get_webview_window("main") {
@@ -3418,7 +3402,7 @@ pub fn run() {
                 if let WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let cfg = load_config();
-                    if !cfg!(debug_assertions) && cfg.minimize_to_tray_on_exit {
+                    if cfg.minimize_to_tray_on_exit {
                         let _ = window.emit("main-window-visibility", false);
                         let _ = window.hide();
                         let app_h = window.app_handle().clone();
@@ -3491,10 +3475,7 @@ pub fn run() {
             tray_menu::show_tray_menu_ready,
             tray_menu::hide_tray_menu,
             tray_menu::tray_menu_action,
-            profile::get_profile_stats,
-            profile::set_profile_username,
-            profile::pick_profile_avatar,
-            profile::clear_profile_avatar,
+            profile::get_capture_totals,
             screenshots::trigger_screenshot,
             screenshots::trigger_color_picker,
             screenshots::get_frozen_screenshot,

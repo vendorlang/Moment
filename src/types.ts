@@ -219,13 +219,9 @@ export interface PendingWhatsNew {
   notes: string | null;
 }
 
-export interface ProfileStats {
-  username: string;
-  avatar_path: string | null;
+export interface CaptureTotals {
   total_clips_captured: number;
   total_screenshots_captured: number;
-  total_usage_seconds: number;
-  first_used_epoch: number;
 }
 
 export interface PendingMigrationInfo {

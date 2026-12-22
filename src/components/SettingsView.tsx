@@ -2901,37 +2901,25 @@ export const SettingsView = memo(function SettingsView({
               <span className="toggle-thumb" />
             </button>
           </div>
-          {(() => {
-            const isDebugBuild = appInfo?.build_profile === "Debug";
-            const effectiveMinimize = isDebugBuild ? false : minimizeToTrayOnExit;
-            return (
-              <div className="keybind-row">
-                <div>
-                  <div className="keybind-name">Minimize to Tray on Exit</div>
-                  <div className="keybind-desc">
-                    {isDebugBuild
-                      ? "Disabled in Debug builds so closing the window always exits"
-                      : "Hide Moment to the system tray when closing the window so clipping stays active"}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={effectiveMinimize}
-                  disabled={isDebugBuild}
-                  className={`toggle-switch ${effectiveMinimize ? "is-on" : ""}`}
-                  data-tooltip={isDebugBuild ? "Disabled in Debug builds" : undefined}
-                  data-tooltip-variant="info"
-                  onClick={() => {
-                    if (isDebugBuild) return;
-                    onChangeStartup(startWithWindows, startMinimized, !minimizeToTrayOnExit);
-                  }}
-                >
-                  <span className="toggle-thumb" />
-                </button>
+          <div className="keybind-row">
+            <div>
+              <div className="keybind-name">Minimize to Tray on Exit</div>
+              <div className="keybind-desc">
+                Hide Moment to the system tray when closing the window so clipping stays active
               </div>
-            );
-          })()}
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={minimizeToTrayOnExit}
+              className={`toggle-switch ${minimizeToTrayOnExit ? "is-on" : ""}`}
+              onClick={() =>
+                onChangeStartup(startWithWindows, startMinimized, !minimizeToTrayOnExit)
+              }
+            >
+              <span className="toggle-thumb" />
+            </button>
+          </div>
         </div>
       </section>
           )}

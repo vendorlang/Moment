@@ -3,7 +3,6 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  Home,
   Film,
   Camera,
   Settings,
@@ -24,7 +23,6 @@ import {
 import { SetupScreen } from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
 import { useClampedMenuRef, useDismissContextMenu } from "./hooks/useViewportMenu";
-import { HomeView } from "./components/HomeView";
 import { ClipsView } from "./components/ClipsView";
 import { ScreenshotsView } from "./components/ScreenshotsView";
 import { SettingsView } from "./components/SettingsView";
@@ -46,7 +44,7 @@ import type {
   NotificationFilters,
   PendingMigrations,
   PendingWhatsNew,
-  ProfileStats,
+  CaptureTotals,
   RecorderStatus,
   ScreenshotItem,
   ScreenshotPreview,
@@ -54,63 +52,12 @@ import type {
 } from "./types";
 import "./App.css";
 
-type Tab = "home" | "clips" | "screenshots" | "settings";
+type Tab = "clips" | "screenshots" | "settings";
 
-const DEFAULT_PROFILE_STATS: ProfileStats = {
-  username: "",
-  avatar_path: null,
+const DEFAULT_CAPTURE_TOTALS: CaptureTotals = {
   total_clips_captured: 0,
   total_screenshots_captured: 0,
-  total_usage_seconds: 0,
-  first_used_epoch: 0,
 };
-
-const HOME_CACHE_KEY = "moment_home_cache_v1";
-const HOME_CACHE_MAX_ITEMS = 12;
-
-interface HomeCacheSnapshot {
-  profile: ProfileStats;
-  recentClips: ClipItem[];
-  recentShots: ScreenshotItem[];
-  totalClipsCount: number;
-  totalShotsCount: number;
-}
-
-function readHomeCache(): HomeCacheSnapshot | null {
-  try {
-    const raw = localStorage.getItem(HOME_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<HomeCacheSnapshot>;
-    if (!parsed || typeof parsed !== "object") return null;
-    const p = parsed.profile;
-    const profile: ProfileStats =
-      p && typeof p === "object"
-        ? {
-            username: typeof p.username === "string" ? p.username : "",
-            avatar_path: typeof p.avatar_path === "string" ? p.avatar_path : null,
-            total_clips_captured: Number(p.total_clips_captured) || 0,
-            total_screenshots_captured: Number(p.total_screenshots_captured) || 0,
-            total_usage_seconds: Number(p.total_usage_seconds) || 0,
-            first_used_epoch: Number(p.first_used_epoch) || 0,
-          }
-        : DEFAULT_PROFILE_STATS;
-    const recentClips = Array.isArray(parsed.recentClips)
-      ? parsed.recentClips.slice(0, HOME_CACHE_MAX_ITEMS)
-      : [];
-    const recentShots = Array.isArray(parsed.recentShots)
-      ? parsed.recentShots.slice(0, HOME_CACHE_MAX_ITEMS)
-      : [];
-    return {
-      profile,
-      recentClips,
-      recentShots,
-      totalClipsCount: Math.max(recentClips.length, Number(parsed.totalClipsCount) || 0),
-      totalShotsCount: Math.max(recentShots.length, Number(parsed.totalShotsCount) || 0),
-    };
-  } catch {
-    return null;
-  }
-}
 
 interface CaptureFormState {
   encoder: string;
@@ -226,47 +173,21 @@ export function App() {
 }
 
 function MainApp() {
-  const initialHomeCacheRef = useRef<HomeCacheSnapshot | null>(null);
-  if (initialHomeCacheRef.current === null) {
-    initialHomeCacheRef.current = readHomeCache() ?? {
-      profile: DEFAULT_PROFILE_STATS,
-      recentClips: [],
-      recentShots: [],
-      totalClipsCount: 0,
-      totalShotsCount: 0,
-    };
-  }
-
   const [report, setReport] = useState<EnvironmentReport | null>(null);
   const [checking, setChecking] = useState(true);
   const [downloading, setDownloading] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
   const [enteredApp, setEnteredApp] = useState(true);
-  const [activeTab, setActiveTab] = useState<Tab>("home");
-  const [windowVisible, setWindowVisible] = useState<boolean>(true);
-  const [profileStats, setProfileStats] = useState<ProfileStats>(
-    () => initialHomeCacheRef.current!.profile
-  );
+  const [activeTab, setActiveTab] = useState<Tab>("clips");
+  const [windowVisible, setWindowVisible] = useState<boolean>(() => !document.hidden);
+  const [captureTotals, setCaptureTotals] = useState<CaptureTotals>(DEFAULT_CAPTURE_TOTALS);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => localStorage.getItem("moment_sidebar_collapsed") === "1"
   );
 
   const [status, setStatus] = useState<RecorderStatus>(DEFAULT_STATUS);
-  const [clips, setClips] = useState<ClipItem[]>(
-    () => initialHomeCacheRef.current!.recentClips
-  );
-  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>(
-    () => initialHomeCacheRef.current!.recentShots
-  );
-  const [clipsLoaded, setClipsLoaded] = useState<boolean>(false);
-  const [shotsLoaded, setShotsLoaded] = useState<boolean>(false);
-  const [cachedLibraryCounts, setCachedLibraryCounts] = useState<{
-    clips: number;
-    screenshots: number;
-  }>(() => ({
-    clips: initialHomeCacheRef.current!.totalClipsCount,
-    screenshots: initialHomeCacheRef.current!.totalShotsCount,
-  }));
+  const [clips, setClips] = useState<ClipItem[]>([]);
+  const [screenshots, setScreenshots] = useState<ScreenshotItem[]>([]);
   const [libraryMeta, setLibraryMeta] = useState<LibraryMeta>({
     favorites: [],
     folders: [],
@@ -916,8 +837,6 @@ function MainApp() {
           };
         });
       });
-      setShotsLoaded(true);
-      setCachedLibraryCounts((prev) => ({ ...prev, screenshots: list.length }));
     } catch {
       // ignore
     }
@@ -951,8 +870,6 @@ function MainApp() {
           };
         });
       });
-      setClipsLoaded(true);
-      setCachedLibraryCounts((prev) => ({ ...prev, clips: list.length }));
     } catch {
       // Ignore if clips folder isn't ready yet
     }
@@ -1393,7 +1310,7 @@ function MainApp() {
       refreshStatus();
       if (p.action === "replay_saved") {
         refreshClips();
-        invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
+        invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
         invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
         const fileName = p.detail?.split(/[\\/]/).pop() ?? "Replay saved";
         pushToast(`Replay clip saved (${clipShortcut})`, fileName, "success", undefined, "film");
@@ -1407,7 +1324,7 @@ function MainApp() {
         );
       } else if (p.action === "recording_stopped") {
         refreshClips();
-        invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
+        invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
         invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
         pushToast(
           `Recording stopped (${recordShortcut})`,
@@ -1444,7 +1361,7 @@ function MainApp() {
     const unlistenShotSaved = listen<string>("screenshot-saved", () => {
       refreshScreenshots();
       refreshStorageSense();
-      invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
+      invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
     });
 
     const unlistenShotBlocked = listen<string>("screenshot-storage-blocked", (event) => {
@@ -1479,10 +1396,9 @@ function MainApp() {
         refreshStatus();
         refreshClips();
         refreshScreenshots();
-        invoke<ProfileStats>("get_profile_stats").then(setProfileStats).catch(() => {});
+        invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
       } else {
-        // Release heavy media elements while hidden in the tray, keeping only the
-        // tiny top Home preview slice in memory so reopening Home never flashes empty.
+        // Release all media elements and library arrays while hidden in the tray to minimize RAM.
         document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
           try {
             el.pause();
@@ -1492,10 +1408,8 @@ function MainApp() {
             // ignore
           }
         });
-        setClips((prev) => prev.slice(0, HOME_CACHE_MAX_ITEMS));
-        setScreenshots((prev) => prev.slice(0, HOME_CACHE_MAX_ITEMS));
-        setClipsLoaded(false);
-        setShotsLoaded(false);
+        setClips([]);
+        setScreenshots([]);
       }
     });
 
@@ -1512,42 +1426,20 @@ function MainApp() {
     };
   }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, refreshStorageSense, pushToast, clipShortcut, recordShortcut]);
 
-  const refreshProfileStats = useCallback(() => {
-    invoke<ProfileStats>("get_profile_stats")
-      .then(setProfileStats)
+  useEffect(() => {
+    try {
+      localStorage.removeItem("moment_home_cache_v1");
+    } catch {
+      // ignore
+    }
+    getCurrentWindow()
+      .isVisible()
+      .then((v) => setWindowVisible(Boolean(v)))
+      .catch(() => {});
+    invoke<CaptureTotals>("get_capture_totals")
+      .then(setCaptureTotals)
       .catch(() => {});
   }, []);
-
-  useEffect(() => {
-    refreshProfileStats();
-  }, [refreshProfileStats]);
-
-  useEffect(() => {
-    if (!windowVisible || activeTab !== "home") return;
-    refreshProfileStats();
-    const id = window.setInterval(refreshProfileStats, 30_000);
-    return () => window.clearInterval(id);
-  }, [windowVisible, activeTab, refreshProfileStats]);
-
-  // Persist a compact Home snapshot so cold starts & tray wakes render instantly without reload flashes
-  useEffect(() => {
-    if (!clipsLoaded && !shotsLoaded && profileStats.total_usage_seconds === 0) return;
-    const timer = window.setTimeout(() => {
-      try {
-        const snapshot: HomeCacheSnapshot = {
-          profile: profileStats,
-          recentClips: clips.slice(0, HOME_CACHE_MAX_ITEMS),
-          recentShots: screenshots.slice(0, HOME_CACHE_MAX_ITEMS),
-          totalClipsCount: clipsLoaded ? clips.length : cachedLibraryCounts.clips,
-          totalShotsCount: shotsLoaded ? screenshots.length : cachedLibraryCounts.screenshots,
-        };
-        localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(snapshot));
-      } catch {
-        // Ignore storage quota errors
-      }
-    }, 350);
-    return () => window.clearTimeout(timer);
-  }, [profileStats, clips, screenshots, clipsLoaded, shotsLoaded, cachedLibraryCounts]);
 
   useEffect(() => {
     if (activeTab === "settings") {
@@ -2943,15 +2835,6 @@ function MainApp() {
       >
         <nav className="nav-list">
           <button
-            className={`nav-item ${activeTab === "home" ? "active" : ""}`}
-            onClick={() => setActiveTab("home")}
-            aria-label="Home"
-            data-tooltip="Home"
-          >
-            <Home size={15} />
-            {!sidebarCollapsed && <span>Home</span>}
-          </button>
-          <button
             className={`nav-item ${activeTab === "clips" ? "active" : ""}`}
             onClick={() => setActiveTab("clips")}
             aria-label="Clips"
@@ -3018,33 +2901,19 @@ function MainApp() {
 
       <div
         className={`main-stage${
-          activeTab === "home" || activeTab === "clips" || activeTab === "screenshots"
+          activeTab === "clips" || activeTab === "screenshots"
             ? " has-bottom-fade"
             : ""
         }`}
       >
         <main className="main-content">
-        {windowVisible && (
-          <div className={`tab-pane${activeTab === "home" ? "" : " is-hidden"}`}>
-            <HomeView
-              profile={profileStats}
-              status={status}
-              clips={clips}
-              screenshots={screenshots}
-              totalClipsCount={clipsLoaded ? clips.length : cachedLibraryCounts.clips}
-              totalScreenshotsCount={shotsLoaded ? screenshots.length : cachedLibraryCounts.screenshots}
-              onRequestClipPreviews={requestClipPreviews}
-              onRequestScreenshotPreviews={requestScreenshotPreviews}
-              onNavigateTab={(tab) => setActiveTab(tab)}
-            />
-          </div>
-        )}
         {windowVisible && activeTab === "clips" && (
           <div className="tab-pane">
             <ClipsView
               report={report}
               status={status}
               clips={clips}
+              totalClipsCaptured={captureTotals.total_clips_captured}
               libraryMeta={libraryMeta}
               onToggleFavorite={handleToggleFavorite}
               onCreateFolder={(name) => handleCreateFolder("clips", name)}
@@ -3107,6 +2976,7 @@ function MainApp() {
             <ScreenshotsView
               report={report}
               screenshots={screenshots}
+              totalScreenshotsCaptured={captureTotals.total_screenshots_captured}
               libraryMeta={libraryMeta}
               onToggleFavorite={handleToggleFavorite}
               onCreateFolder={(name) => handleCreateFolder("screenshots", name)}
@@ -3276,7 +3146,7 @@ function MainApp() {
           </div>
         )}
         </main>
-        {(activeTab === "home" || activeTab === "clips" || activeTab === "screenshots") && (
+        {(activeTab === "clips" || activeTab === "screenshots") && (
           <div className="page-bottom-fade" aria-hidden="true" />
         )}
       </div>

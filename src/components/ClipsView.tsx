@@ -34,6 +34,7 @@ import type {
 } from "../types";
 import { VideoPlayer, prefetchClipTracks } from "./VideoPlayer";
 import { useMarqueeSelection } from "../hooks/useMarqueeSelection";
+import { useVisibleGridPaths } from "../hooks/useViewportVisibility";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
 import {
   useClampedMenuRef,
@@ -89,6 +90,7 @@ interface ClipsViewProps {
   report: EnvironmentReport | null;
   status: RecorderStatus;
   clips: ClipItem[];
+  totalClipsCaptured?: number;
   libraryMeta: LibraryMeta;
   onToggleFavorite: (paths: string[], favorite: boolean) => Promise<void>;
   onCreateFolder: (name: string) => Promise<void>;
@@ -147,6 +149,7 @@ export const ClipsView = memo(function ClipsView({
   report,
   status,
   clips,
+  totalClipsCaptured = 0,
   libraryMeta,
   onToggleFavorite,
   onCreateFolder,
@@ -316,18 +319,27 @@ export const ClipsView = memo(function ClipsView({
     () => visibleClips.slice(0, renderCount),
     [visibleClips, renderCount]
   );
+  const renderedClipPaths = useMemo(
+    () => renderedClips.map((c) => c.path),
+    [renderedClips]
+  );
+  const inViewClipPaths = useVisibleGridPaths(gridRef, renderedClipPaths);
   const hasMoreClips = renderCount < visibleClips.length;
 
-  // Hydrate thumbnails & durations strictly for the currently rendered batch
+  // Hydrate thumbnails & durations strictly for cards currently near the viewport
   useEffect(() => {
     if (!onRequestClipPreviews || renderedClips.length === 0) return;
     const needed = renderedClips
-      .filter((c) => !c.thumbnail_path || c.duration_seconds === null)
+      .filter(
+        (c) =>
+          inViewClipPaths.has(c.path) &&
+          (!c.thumbnail_path || c.duration_seconds === null)
+      )
       .map((c) => c.path);
     if (needed.length > 0) {
       onRequestClipPreviews(needed);
     }
-  }, [renderedClips, onRequestClipPreviews]);
+  }, [renderedClips, inViewClipPaths, onRequestClipPreviews]);
 
   // Progressive infinite scroll: load the next batch smoothly before hitting the bottom
   useEffect(() => {
@@ -781,6 +793,9 @@ export const ClipsView = memo(function ClipsView({
                   in <code>{report?.clips_dir ?? "Videos/Moment"}</code>
                 </>
               )}
+              {Math.max(clips.length, totalClipsCaptured) > 0 && (
+                <> • {Math.max(clips.length, totalClipsCaptured).toLocaleString()} captured total</>
+              )}
             </span>
           </div>
           <div className="library-actions">
@@ -977,8 +992,8 @@ export const ClipsView = memo(function ClipsView({
                 <Film size={32} />
                 <h3>No clips yet</h3>
                 <p>
-                  Capture instant replays or recordings from the Home page or with your
-                  global shortcuts to see them here.
+                  Capture instant replays or recordings with your global shortcuts
+                  to see them here.
                 </p>
               </>
             )}
@@ -989,6 +1004,7 @@ export const ClipsView = memo(function ClipsView({
             {renderedClips.map((clip, index) => {
               const isSelected = selectedPaths.has(clip.path);
               const isFav = favoriteSet.has(clip.path);
+              const isInView = inViewClipPaths.has(clip.path);
               const assignedFolderId = libraryMeta.folder_items[clip.path];
               const assignedFolder = assignedFolderId ? folderById.get(assignedFolderId) : undefined;
               return (
@@ -1013,7 +1029,7 @@ export const ClipsView = memo(function ClipsView({
                   onContextMenu={(e) => handleCardContextMenu(e, clip, index)}
                 >
                   <div className="clip-thumb">
-                    {clip.thumbnail_path && (
+                    {isInView && clip.thumbnail_path && (
                       <img
                         src={convertFileSrc(clip.thumbnail_path)}
                         alt={clip.name}
