@@ -966,6 +966,7 @@ export function VideoPlayer({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.documentElement.dataset.settingsOpen === "1") return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();

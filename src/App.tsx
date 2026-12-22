@@ -19,6 +19,7 @@ import {
   Download,
   Sparkles,
   Star,
+  PanelLeft,
 } from "lucide-react";
 import { SetupScreen } from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
@@ -53,7 +54,7 @@ import type {
 } from "./types";
 import "./App.css";
 
-type Tab = "clips" | "screenshots" | "settings";
+type Tab = "clips" | "screenshots";
 
 const DEFAULT_CAPTURE_TOTALS: CaptureTotals = {
   total_clips_captured: 0,
@@ -180,6 +181,10 @@ function MainApp() {
   const [installError, setInstallError] = useState<string | null>(null);
   const [enteredApp, setEnteredApp] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>("clips");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsClosing, setSettingsClosing] = useState(false);
+  const [unsavedShakeKey, setUnsavedShakeKey] = useState(0);
+  const settingsCloseTimerRef = useRef<number | null>(null);
   const [windowVisible, setWindowVisible] = useState<boolean>(() => !document.hidden);
   const windowVisibleRef = useRef<boolean>(windowVisible);
   windowVisibleRef.current = windowVisible;
@@ -1266,6 +1271,97 @@ function MainApp() {
     setCaptureFraming(appliedCapture.captureFraming);
   };
 
+  const openSettings = useCallback(() => {
+    if (settingsCloseTimerRef.current !== null) {
+      window.clearTimeout(settingsCloseTimerRef.current);
+      settingsCloseTimerRef.current = null;
+    }
+    setSettingsClosing(false);
+    setSettingsOpen(true);
+  }, []);
+
+  const requestCloseSettings = useCallback(
+    (force = false) => {
+      if (!settingsOpen || settingsClosing) return;
+      if (!force && (hasUnsavedCaptureChanges || savingCapture)) {
+        setUnsavedShakeKey((k) => k + 1);
+        return;
+      }
+      if (settingsCloseTimerRef.current !== null) {
+        window.clearTimeout(settingsCloseTimerRef.current);
+        settingsCloseTimerRef.current = null;
+      }
+      if (reducedMotion) {
+        setSettingsClosing(false);
+        setSettingsOpen(false);
+        return;
+      }
+      setSettingsClosing(true);
+      settingsCloseTimerRef.current = window.setTimeout(() => {
+        settingsCloseTimerRef.current = null;
+        setSettingsOpen(false);
+        setSettingsClosing(false);
+      }, 150);
+    },
+    [settingsOpen, settingsClosing, hasUnsavedCaptureChanges, savingCapture, reducedMotion]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (settingsCloseTimerRef.current !== null) {
+        window.clearTimeout(settingsCloseTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (settingsOpen && enteredApp && windowVisible) {
+      root.dataset.settingsOpen = "1";
+    } else {
+      delete root.dataset.settingsOpen;
+    }
+    return () => {
+      delete root.dataset.settingsOpen;
+    };
+  }, [settingsOpen, enteredApp, windowVisible]);
+
+  useEffect(() => {
+    const onSettingsKeyDown = (e: KeyboardEvent) => {
+      if (!enteredApp || !windowVisible) return;
+      if (confirmExitOpen || updateModalOpen || Boolean(whatsNew)) return;
+      if (e.key === "Escape") {
+        if (globalMenuState && !globalMenuState.closing) return;
+        if (settingsOpen && !settingsClosing) {
+          e.preventDefault();
+          requestCloseSettings();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        if (settingsOpen && !settingsClosing) {
+          requestCloseSettings();
+        } else {
+          openSettings();
+        }
+      }
+    };
+    window.addEventListener("keydown", onSettingsKeyDown);
+    return () => window.removeEventListener("keydown", onSettingsKeyDown);
+  }, [
+    enteredApp,
+    windowVisible,
+    confirmExitOpen,
+    updateModalOpen,
+    whatsNew,
+    globalMenuState,
+    settingsOpen,
+    settingsClosing,
+    openSettings,
+    requestCloseSettings,
+  ]);
+
   useEffect(() => {
     const onVisibilityChange = () => {
       if (!document.hidden) {
@@ -1461,9 +1557,19 @@ function MainApp() {
       }
     });
 
-    const unlistenTrayNav = listen<Tab>("tray-navigate", (event) => {
+    const unlistenTrayNav = listen<Tab | "settings">("tray-navigate", (event) => {
       setEnteredApp(true);
-      setActiveTab(event.payload);
+      if (event.payload === "settings") {
+        openSettings();
+      } else {
+        if (settingsCloseTimerRef.current !== null) {
+          window.clearTimeout(settingsCloseTimerRef.current);
+          settingsCloseTimerRef.current = null;
+        }
+        setSettingsClosing(false);
+        setSettingsOpen(false);
+        setActiveTab(event.payload);
+      }
     });
 
     const unlistenShotSaved = listen<string>("screenshot-saved", () => {
@@ -1541,7 +1647,7 @@ function MainApp() {
       unlistenConfirmExit.then((unlisten) => unlisten());
       unlistenWinVis.then((unlisten) => unlisten());
     };
-  }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, refreshStorageSense, pushToast, clipShortcut, recordShortcut, reloadMainUiOnShow, unloadMainUiForTray]);
+  }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, refreshStorageSense, pushToast, clipShortcut, recordShortcut, reloadMainUiOnShow, unloadMainUiForTray, openSettings]);
 
   useEffect(() => {
     try {
@@ -1562,11 +1668,11 @@ function MainApp() {
   }, [reloadMainUiOnShow, unloadMainUiForTray]);
 
   useEffect(() => {
-    if (activeTab === "settings") {
+    if (settingsOpen) {
       refreshStorageSense();
       refreshPendingMigrations();
     }
-  }, [activeTab, clips.length, screenshots.length, refreshStorageSense, refreshPendingMigrations]);
+  }, [settingsOpen, clips.length, screenshots.length, refreshStorageSense, refreshPendingMigrations]);
 
   const handleDownloadFfmpeg = async () => {
     setDownloading(true);
@@ -2861,9 +2967,37 @@ function MainApp() {
 
   const appWindow = getCurrentWindow();
 
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      localStorage.setItem("moment_sidebar_collapsed", next ? "1" : "0");
+      return next;
+    });
+  }, []);
+
+  const formatElapsed = (secs: number) => {
+    const total = Math.max(0, Math.floor(secs));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  };
+
   const renderTitleBar = () => (
     <header className="titlebar" data-tauri-drag-region>
       <div className="titlebar-left" data-tauri-drag-region>
+        {enteredApp && (
+          <button
+            type="button"
+            className="titlebar-sidebar-btn"
+            onClick={toggleSidebar}
+            aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            data-tooltip={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            data-tooltip-pos="bottom"
+            data-tooltip-variant="compact"
+          >
+            <PanelLeft size={14} />
+          </button>
+        )}
         <img
           src="/app-icon.png"
           alt="Moment"
@@ -2874,6 +3008,21 @@ function MainApp() {
         <span className="titlebar-title" data-tauri-drag-region>
           Moment
         </span>
+        {enteredApp && (
+          <span
+            className={`titlebar-status-pill is-${status.mode}`}
+            data-tauri-drag-region
+          >
+            <span className="titlebar-status-dot" />
+            <span data-tauri-drag-region>
+              {status.mode === "recording"
+                ? `REC ${formatElapsed(status.elapsed_seconds)}`
+                : status.mode === "buffering"
+                ? `Replay · ${status.buffer_seconds}s`
+                : "Idle"}
+            </span>
+          </span>
+        )}
       </div>
       <div className="titlebar-actions">
         <button
@@ -2890,7 +3039,7 @@ function MainApp() {
           onClick={() => appWindow.toggleMaximize()}
           aria-label="Maximize"
         >
-          <Square size={12} />
+          <Square size={11} />
         </button>
         <button
           type="button"
@@ -2898,7 +3047,7 @@ function MainApp() {
           onClick={() => appWindow.close()}
           aria-label="Close"
         >
-          <X size={15} />
+          <X size={14} />
         </button>
       </div>
     </header>
@@ -2953,31 +3102,36 @@ function MainApp() {
         className={`sidebar ${sidebarCollapsed ? "is-collapsed" : ""}`}
         onDoubleClick={(e) => {
           if ((e.target as HTMLElement).closest("button, a, input")) return;
-          setSidebarCollapsed((prev) => {
-            const next = !prev;
-            localStorage.setItem("moment_sidebar_collapsed", next ? "1" : "0");
-            return next;
-          });
+          toggleSidebar();
         }}
       >
         <nav className="nav-list">
+          {!sidebarCollapsed && <div className="sidebar-section-label">Library</div>}
           <button
             className={`nav-item ${activeTab === "clips" ? "active" : ""}`}
             onClick={() => setActiveTab("clips")}
             aria-label="Clips"
-            data-tooltip="Clips"
+            data-tooltip={sidebarCollapsed ? "Clips" : undefined}
+            data-tooltip-pos="right"
           >
             <Film size={15} />
             {!sidebarCollapsed && <span>Clips</span>}
+            {!sidebarCollapsed && clips.length > 0 && (
+              <span className="nav-count">{clips.length}</span>
+            )}
           </button>
           <button
             className={`nav-item ${activeTab === "screenshots" ? "active" : ""}`}
             onClick={() => setActiveTab("screenshots")}
             aria-label="Screenshots"
-            data-tooltip="Screenshots"
+            data-tooltip={sidebarCollapsed ? "Screenshots" : undefined}
+            data-tooltip-pos="right"
           >
             <Camera size={15} />
             {!sidebarCollapsed && <span>Screenshots</span>}
+            {!sidebarCollapsed && screenshots.length > 0 && (
+              <span className="nav-count">{screenshots.length}</span>
+            )}
           </button>
         </nav>
 
@@ -2991,16 +3145,23 @@ function MainApp() {
               );
             }}
             aria-label="Star on GitHub"
-            data-tooltip="Star on GitHub"
+            data-tooltip={sidebarCollapsed ? "Star on GitHub" : undefined}
+            data-tooltip-pos="right"
           >
             <Star size={15} />
             {!sidebarCollapsed && <span>Star on GitHub</span>}
           </button>
           <button
-            className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
-            onClick={() => setActiveTab("settings")}
+            className={`nav-item ${settingsOpen && !settingsClosing ? "active" : ""}`}
+            onClick={() =>
+              settingsOpen && !settingsClosing ? requestCloseSettings() : openSettings()
+            }
             aria-label="Settings"
+            aria-haspopup="dialog"
+            aria-expanded={settingsOpen && !settingsClosing}
             data-tooltip={availableUpdate ? "Settings • Update available" : "Settings"}
+            data-tooltip-kbd="Ctrl+,"
+            data-tooltip-pos="right"
           >
             <Settings size={15} />
             {!sidebarCollapsed && <span>Settings</span>}
@@ -3026,13 +3187,7 @@ function MainApp() {
         </div>
       </aside>
 
-      <div
-        className={`main-stage${
-          activeTab === "clips" || activeTab === "screenshots"
-            ? " has-bottom-fade"
-            : ""
-        }`}
-      >
+      <div className="main-stage has-bottom-fade">
         <main className="main-content">
         {windowVisible && activeTab === "clips" && (
           <div className="tab-pane">
@@ -3141,142 +3296,164 @@ function MainApp() {
           </div>
         )}
 
-        {windowVisible && activeTab === "settings" && (
-          <div className="tab-pane">
-            <SettingsView
-            report={report}
-            checking={checking}
-            downloading={downloading}
-            installError={installError}
-            onRecheck={() => runCheck(false)}
-            onDownloadFfmpeg={handleDownloadFfmpeg}
-            onUninstallDependencies={handleUninstallDependencies}
-            onSetCustomDir={handleSetCustomDir}
-            onChangeClipsDir={handleChangeClipsDir}
-            screenshotsDir={screenshotsDir}
-            onChangeScreenshotsDir={handleChangeScreenshotsDir}
-            screenshotCopyToClipboard={screenshotCopyToClipboard}
-            screenshotSaveToStorage={screenshotSaveToStorage}
-            screenshotShowPreview={screenshotShowPreview}
-            screenshotQuality={screenshotQuality}
-            screenshotHighlightStyle={screenshotHighlightStyle}
-            onChangeScreenshotSettings={handleChangeScreenshotSettings}
-            clipNameFormat={clipNameFormat}
-            recordingNameFormat={recordingNameFormat}
-            screenshotNameFormat={screenshotNameFormat}
-            onChangeNameFormats={handleChangeNameFormats}
-            storageSenseClipsEnabled={storageSenseClipsEnabled}
-            storageSenseClipsMaxGb={storageSenseClipsMaxGb}
-            storageSenseClipsUsedBytes={storageSenseClipsUsedBytes}
-            storageSenseScreenshotsEnabled={storageSenseScreenshotsEnabled}
-            storageSenseScreenshotsMaxMb={storageSenseScreenshotsMaxMb}
-            storageSenseScreenshotsUsedBytes={storageSenseScreenshotsUsedBytes}
-            onChangeStorageSense={handleChangeStorageSense}
-            organizeClipsByGame={organizeClipsByGame}
-            onChangeOrganizeClipsByGame={handleChangeOrganizeClipsByGame}
-            pendingMigrations={pendingMigrations}
-            migratingClips={migratingClips}
-            migratingScreenshots={migratingScreenshots}
-            onMigrateClips={handleMigrateClips}
-            onMigrateScreenshots={handleMigrateScreenshots}
-            onContinue={handleContinue}
-            isRecording={status.mode === "recording"}
-            selectedEncoder={selectedEncoder}
-            onChangeEncoder={setSelectedEncoder}
-            resolution={resolution}
-            onChangeResolution={setResolution}
-            fps={fps}
-            onChangeFps={setFps}
-            bufferSeconds={bufferSeconds}
-            onChangeBufferSeconds={setBufferSeconds}
-            audioTracks={audioTracks}
-            onChangeAudioTracks={setAudioTracks}
-            outputDevice={outputDevice}
-            onChangeOutputDevice={setOutputDevice}
-            micDevice={micDevice}
-            onChangeMicDevice={setMicDevice}
-            gpuIndex={gpuIndex}
-            onChangeGpuIndex={setGpuIndex}
-            monitorIndex={monitorIndex}
-            onChangeMonitorIndex={setMonitorIndex}
-            videoQuality={videoQuality}
-            onChangeVideoQuality={setVideoQuality}
-            customBitrateMbps={customBitrateMbps}
-            onChangeCustomBitrateMbps={setCustomBitrateMbps}
-            audioBitrateKbps={audioBitrateKbps}
-            onChangeAudioBitrateKbps={setAudioBitrateKbps}
-            captureFraming={captureFraming}
-            onChangeCaptureFraming={setCaptureFraming}
-            clipShortcut={clipShortcut}
-            recordShortcut={recordShortcut}
-            screenshotShortcut={screenshotShortcut}
-            colorPickerShortcut={colorPickerShortcut}
-            bookmarkShortcut={bookmarkShortcut}
-            colorCopyFormat={colorCopyFormat}
-            onChangeColorCopyFormat={handleChangeColorCopyFormat}
-            onChangeKeybinds={handleUpdateKeybinds}
-            notificationsEnabled={notificationsEnabled}
-            onToggleNotifications={handleToggleNotifications}
-            telemetryEnabled={telemetryEnabled}
-            onToggleTelemetry={handleToggleTelemetry}
-            autoCheckUpdates={autoCheckUpdates}
-            onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
-            availableUpdate={availableUpdate}
-            installingUpdate={installingUpdate}
-            onUpdateFound={handleUpdateFound}
-            onInstallUpdate={handleInstallUpdate}
-            notificationDurationMs={notificationDurationMs}
-            onChangeNotificationDuration={handleChangeNotificationDuration}
-            notificationFilters={notificationFilters}
-            onChangeNotificationFilters={handleChangeNotificationFilters}
-            startWithWindows={startWithWindows}
-            startMinimized={startMinimized}
-            minimizeToTrayOnExit={minimizeToTrayOnExit}
-            onChangeStartup={handleChangeStartup}
-            clipSound={clipSound}
-            clipSoundEnabled={clipSoundEnabled}
-            customSoundPath={customSoundPath}
-            onToggleClipSound={handleToggleClipSound}
-            onChangeClipSound={handleChangeClipSound}
-            onPreviewClipSound={handlePreviewClipSound}
-            onPickCustomSound={handlePickCustomSound}
-            theme={theme}
-            onChangeTheme={(next) => {
-              if (next === "wallpaper") {
-                refreshWallpaperTheme();
-              }
-              setTheme(next);
-            }}
-            wallpaperSwatch={
-              wallpaperPalette
-                ? { bg: wallpaperPalette.surface, accent: wallpaperPalette.accent }
-                : null
-            }
-            onRescanWallpaper={refreshWallpaperTheme}
-            reducedMotion={reducedMotion}
-            onToggleReducedMotion={setReducedMotion}
-            sidebarCollapsed={sidebarCollapsed}
-            onToggleSidebarCollapsed={(next) => {
-              setSidebarCollapsed(next);
-              localStorage.setItem("moment_sidebar_collapsed", next ? "1" : "0");
-            }}
-            uiZoom={uiZoom}
-            onChangeUiZoom={applyZoom}
-            onShowSetup={() => setEnteredApp(false)}
-            onRestartRecorder={handleRestartRecorder}
-            onResetSettings={handleResetSettings}
-            hasUnsavedCaptureChanges={hasUnsavedCaptureChanges}
-            savingCaptureChanges={savingCapture}
-            onSaveCaptureChanges={handleSaveCaptureSettings}
-            onCancelCaptureChanges={handleCancelCaptureSettings}
-          />
-          </div>
-        )}
         </main>
-        {(activeTab === "clips" || activeTab === "screenshots") && (
-          <div className="page-bottom-fade" aria-hidden="true" />
-        )}
+        <div className="page-bottom-fade" aria-hidden="true" />
       </div>
+
+      {windowVisible && settingsOpen && (
+        <div
+          className={`settings-modal-backdrop ${settingsClosing ? "is-closing" : ""}`}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Settings"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              requestCloseSettings();
+            }
+          }}
+        >
+          <div
+            className={`settings-modal-window ${settingsClosing ? "is-closing" : ""}`}
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <SettingsView
+              report={report}
+              checking={checking}
+              downloading={downloading}
+              installError={installError}
+              onRecheck={() => runCheck(false)}
+              onDownloadFfmpeg={handleDownloadFfmpeg}
+              onUninstallDependencies={handleUninstallDependencies}
+              onSetCustomDir={handleSetCustomDir}
+              onChangeClipsDir={handleChangeClipsDir}
+              screenshotsDir={screenshotsDir}
+              onChangeScreenshotsDir={handleChangeScreenshotsDir}
+              screenshotCopyToClipboard={screenshotCopyToClipboard}
+              screenshotSaveToStorage={screenshotSaveToStorage}
+              screenshotShowPreview={screenshotShowPreview}
+              screenshotQuality={screenshotQuality}
+              screenshotHighlightStyle={screenshotHighlightStyle}
+              onChangeScreenshotSettings={handleChangeScreenshotSettings}
+              clipNameFormat={clipNameFormat}
+              recordingNameFormat={recordingNameFormat}
+              screenshotNameFormat={screenshotNameFormat}
+              onChangeNameFormats={handleChangeNameFormats}
+              storageSenseClipsEnabled={storageSenseClipsEnabled}
+              storageSenseClipsMaxGb={storageSenseClipsMaxGb}
+              storageSenseClipsUsedBytes={storageSenseClipsUsedBytes}
+              storageSenseScreenshotsEnabled={storageSenseScreenshotsEnabled}
+              storageSenseScreenshotsMaxMb={storageSenseScreenshotsMaxMb}
+              storageSenseScreenshotsUsedBytes={storageSenseScreenshotsUsedBytes}
+              onChangeStorageSense={handleChangeStorageSense}
+              organizeClipsByGame={organizeClipsByGame}
+              onChangeOrganizeClipsByGame={handleChangeOrganizeClipsByGame}
+              pendingMigrations={pendingMigrations}
+              migratingClips={migratingClips}
+              migratingScreenshots={migratingScreenshots}
+              onMigrateClips={handleMigrateClips}
+              onMigrateScreenshots={handleMigrateScreenshots}
+              onContinue={() => {
+                requestCloseSettings(true);
+                handleContinue();
+              }}
+              isRecording={status.mode === "recording"}
+              selectedEncoder={selectedEncoder}
+              onChangeEncoder={setSelectedEncoder}
+              resolution={resolution}
+              onChangeResolution={setResolution}
+              fps={fps}
+              onChangeFps={setFps}
+              bufferSeconds={bufferSeconds}
+              onChangeBufferSeconds={setBufferSeconds}
+              audioTracks={audioTracks}
+              onChangeAudioTracks={setAudioTracks}
+              outputDevice={outputDevice}
+              onChangeOutputDevice={setOutputDevice}
+              micDevice={micDevice}
+              onChangeMicDevice={setMicDevice}
+              gpuIndex={gpuIndex}
+              onChangeGpuIndex={setGpuIndex}
+              monitorIndex={monitorIndex}
+              onChangeMonitorIndex={setMonitorIndex}
+              videoQuality={videoQuality}
+              onChangeVideoQuality={setVideoQuality}
+              customBitrateMbps={customBitrateMbps}
+              onChangeCustomBitrateMbps={setCustomBitrateMbps}
+              audioBitrateKbps={audioBitrateKbps}
+              onChangeAudioBitrateKbps={setAudioBitrateKbps}
+              captureFraming={captureFraming}
+              onChangeCaptureFraming={setCaptureFraming}
+              clipShortcut={clipShortcut}
+              recordShortcut={recordShortcut}
+              screenshotShortcut={screenshotShortcut}
+              colorPickerShortcut={colorPickerShortcut}
+              bookmarkShortcut={bookmarkShortcut}
+              colorCopyFormat={colorCopyFormat}
+              onChangeColorCopyFormat={handleChangeColorCopyFormat}
+              onChangeKeybinds={handleUpdateKeybinds}
+              notificationsEnabled={notificationsEnabled}
+              onToggleNotifications={handleToggleNotifications}
+              telemetryEnabled={telemetryEnabled}
+              onToggleTelemetry={handleToggleTelemetry}
+              autoCheckUpdates={autoCheckUpdates}
+              onToggleAutoCheckUpdates={handleToggleAutoCheckUpdates}
+              availableUpdate={availableUpdate}
+              installingUpdate={installingUpdate}
+              onUpdateFound={handleUpdateFound}
+              onInstallUpdate={handleInstallUpdate}
+              notificationDurationMs={notificationDurationMs}
+              onChangeNotificationDuration={handleChangeNotificationDuration}
+              notificationFilters={notificationFilters}
+              onChangeNotificationFilters={handleChangeNotificationFilters}
+              startWithWindows={startWithWindows}
+              startMinimized={startMinimized}
+              minimizeToTrayOnExit={minimizeToTrayOnExit}
+              onChangeStartup={handleChangeStartup}
+              clipSound={clipSound}
+              clipSoundEnabled={clipSoundEnabled}
+              customSoundPath={customSoundPath}
+              onToggleClipSound={handleToggleClipSound}
+              onChangeClipSound={handleChangeClipSound}
+              onPreviewClipSound={handlePreviewClipSound}
+              onPickCustomSound={handlePickCustomSound}
+              theme={theme}
+              onChangeTheme={(next) => {
+                if (next === "wallpaper") {
+                  refreshWallpaperTheme();
+                }
+                setTheme(next);
+              }}
+              wallpaperSwatch={
+                wallpaperPalette
+                  ? { bg: wallpaperPalette.surface, accent: wallpaperPalette.accent }
+                  : null
+              }
+              onRescanWallpaper={refreshWallpaperTheme}
+              reducedMotion={reducedMotion}
+              onToggleReducedMotion={setReducedMotion}
+              sidebarCollapsed={sidebarCollapsed}
+              onToggleSidebarCollapsed={(next) => {
+                setSidebarCollapsed(next);
+                localStorage.setItem("moment_sidebar_collapsed", next ? "1" : "0");
+              }}
+              uiZoom={uiZoom}
+              onChangeUiZoom={applyZoom}
+              onShowSetup={() => {
+                requestCloseSettings(true);
+                setEnteredApp(false);
+              }}
+              onRestartRecorder={handleRestartRecorder}
+              onResetSettings={handleResetSettings}
+              hasUnsavedCaptureChanges={hasUnsavedCaptureChanges}
+              savingCaptureChanges={savingCapture}
+              onSaveCaptureChanges={handleSaveCaptureSettings}
+              onCancelCaptureChanges={handleCancelCaptureSettings}
+              onClose={() => requestCloseSettings()}
+              unsavedShakeKey={unsavedShakeKey}
+            />
+          </div>
+        </div>
+      )}
       </div>
     </div>
   );

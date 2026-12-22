@@ -28,6 +28,7 @@ import {
   Trash2,
   Volume2,
   Wrench,
+  X,
 } from "lucide-react";
 import type {
   AudioAppInfo,
@@ -182,10 +183,12 @@ interface SettingsViewProps {
   savingCaptureChanges: boolean;
   onSaveCaptureChanges: () => Promise<void>;
   onCancelCaptureChanges: () => void;
+  onClose?: () => void;
+  unsavedShakeKey?: number;
 }
 
 const THEME_OPTIONS = [
-  { id: "default", name: "Default", bg: "#111113", accent: "#fafafa" },
+  { id: "default", name: "Default", bg: "#111111", accent: "#fafafa" },
   { id: "oled", name: "OLED Black", bg: "#000000", accent: "#ffffff" },
   { id: "moss", name: "Moss Green", bg: "#0f1812", accent: "#74d987" },
   { id: "emerald", name: "Emerald", bg: "#0a1b16", accent: "#34d399" },
@@ -351,6 +354,8 @@ export const SettingsView = memo(function SettingsView({
   savingCaptureChanges,
   onSaveCaptureChanges,
   onCancelCaptureChanges,
+  onClose,
+  unsavedShakeKey = 0,
 }: SettingsViewProps) {
   const [audioApps, setAudioApps] = useState<AudioAppInfo[]>([]);
   const [hwDevices, setHwDevices] = useState<HardwareDevicesInfo>({
@@ -417,6 +422,7 @@ export const SettingsView = memo(function SettingsView({
   }, [availableUpdate, updateResult]);
   const [advancedOpen, setAdvancedOpen] = useState(true);
   const [notifTypesOpen, setNotifTypesOpen] = useState(false);
+  const [shakingUnsaved, setShakingUnsaved] = useState(false);
   const [activeCategory, setActiveCategory] = useState<
     | "capture"
     | "devices"
@@ -676,6 +682,41 @@ export const SettingsView = memo(function SettingsView({
     window.addEventListener("mousedown", onMouseDown);
     return () => window.removeEventListener("mousedown", onMouseDown);
   }, [durationMenuOpen]);
+
+  useEffect(() => {
+    if (!audioMenuOpen && !durationMenuOpen && !(tokenMenuState && !tokenMenuState.closing)) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (tokenMenuState && !tokenMenuState.closing) {
+        closeTokenMenu();
+      } else if (audioMenuOpen) {
+        setAudioMenuOpen(false);
+      } else if (durationMenuOpen) {
+        setDurationMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [audioMenuOpen, durationMenuOpen, tokenMenuState, closeTokenMenu]);
+
+  useEffect(() => {
+    if (unsavedShakeKey <= 0 || !hasUnsavedCaptureChanges) return;
+    setShakingUnsaved(false);
+    const raf = window.requestAnimationFrame(() => {
+      setShakingUnsaved(true);
+    });
+    const timer = window.setTimeout(() => {
+      setShakingUnsaved(false);
+    }, 460);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [unsavedShakeKey, hasUnsavedCaptureChanges]);
 
   const encoders = report?.encoders ?? [];
 
@@ -1298,7 +1339,9 @@ export const SettingsView = memo(function SettingsView({
   return (
     <div className="settings-layout">
       <aside className="settings-sidebar" aria-label="Settings categories">
-        <div className="settings-sidebar-title">Settings</div>
+        <div className="settings-sidebar-header">
+          <div className="settings-sidebar-title">Settings</div>
+        </div>
         <nav className="settings-sidebar-nav">
           {settingsCategoryGroups.map((grp) => (
             <div key={grp.group} className="settings-sidebar-group">
@@ -1324,14 +1367,37 @@ export const SettingsView = memo(function SettingsView({
             </div>
           ))}
         </nav>
+        {appInfo && (
+          <div className="settings-sidebar-footer">
+            <span>Moment v{appInfo.version}</span>
+          </div>
+        )}
       </aside>
 
-      <div className="settings-content-pane" ref={settingsContentRef}>
-        <div className="settings-page">
-          <div className="stub-header">
+      <div className="settings-main">
+        <header className="settings-pane-header">
+          <div className="settings-pane-heading">
             <h2>{activeCategoryMeta.title}</h2>
             <p>{activeCategoryMeta.desc}</p>
           </div>
+          {onClose && (
+            <button
+              type="button"
+              className="settings-close-btn"
+              onClick={onClose}
+              aria-label="Close settings"
+              data-tooltip="Close settings"
+              data-tooltip-kbd="Esc"
+              data-tooltip-pos="bottom"
+              data-tooltip-variant="compact"
+            >
+              <X size={16} />
+            </button>
+          )}
+        </header>
+
+        <div className="settings-content-pane" ref={settingsContentRef}>
+          <div className={`settings-page ${hasUnsavedCaptureChanges ? "has-unsaved-bar" : ""}`}>
 
           {activeCategory === "capture" && (
             <section className="settings-card">
@@ -3330,32 +3396,40 @@ export const SettingsView = memo(function SettingsView({
       </section>
           )}
 
-      {hasUnsavedCaptureChanges && (
-        <div className="unsaved-settings-bar" role="region" aria-label="Unsaved capture settings">
-          <div className="unsaved-settings-text">
-            <strong>Unsaved capture changes</strong>
-            <span>Save to apply your new video &amp; audio settings and restart the recorder.</span>
-          </div>
-          <div className="unsaved-settings-actions">
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={savingCaptureChanges}
-              onClick={onCancelCaptureChanges}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="btn btn-accent btn-sm"
-              disabled={savingCaptureChanges}
-              onClick={onSaveCaptureChanges}
-            >
-              <Check size={13} /> {savingCaptureChanges ? "Saving..." : "Save Changes"}
-            </button>
           </div>
         </div>
-      )}
+
+        {hasUnsavedCaptureChanges && (
+          <div
+            className={`unsaved-settings-bar ${shakingUnsaved ? "is-shaking" : ""}`}
+            role="region"
+            aria-label="Unsaved capture settings"
+          >
+            <div className="unsaved-settings-text">
+              <strong>Unsaved capture changes</strong>
+              <span>Save to apply your new video &amp; audio settings and restart the recorder.</span>
+            </div>
+            <div className="unsaved-settings-actions">
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                disabled={savingCaptureChanges}
+                onClick={onCancelCaptureChanges}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-accent btn-sm"
+                disabled={savingCaptureChanges}
+                onClick={onSaveCaptureChanges}
+              >
+                <Check size={13} /> {savingCaptureChanges ? "Saving..." : "Save Changes"}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {tokenMenuState && (
         <div
@@ -3383,8 +3457,6 @@ export const SettingsView = memo(function SettingsView({
           ))}
         </div>
       )}
-        </div>
-      </div>
     </div>
   );
 });

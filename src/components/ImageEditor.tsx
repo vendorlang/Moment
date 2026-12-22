@@ -1116,6 +1116,7 @@ export function ImageEditor({
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.documentElement.dataset.settingsOpen === "1") return;
       if (textInput) {
         if (e.key === "Escape") {
           e.preventDefault();

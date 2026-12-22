@@ -286,6 +286,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.documentElement.dataset.settingsOpen === "1") return;
       const target = e.target as HTMLElement | null;
       const isTyping =
         target?.tagName === "INPUT" ||

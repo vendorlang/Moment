@@ -378,6 +378,7 @@ export const ClipsView = memo(function ClipsView({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (document.documentElement.dataset.settingsOpen === "1") return;
       const target = e.target as HTMLElement | null;
       const isTyping =
         target?.tagName === "INPUT" ||
