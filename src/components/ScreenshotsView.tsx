@@ -211,12 +211,12 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     () => renderedShots.map((s) => s.path),
     [renderedShots]
   );
-  const inViewShotPaths = useVisibleGridPaths(gridRef, renderedShotPaths);
+  const inViewShotPaths = useVisibleGridPaths(gridRef, renderedShotPaths, !editingShot);
   const hasMoreShots = renderCount < visibleShots.length;
 
   // Hydrate thumbnails & dimensions strictly for cards currently near the viewport
   useEffect(() => {
-    if (!onRequestScreenshotPreviews || renderedShots.length === 0) return;
+    if (editingShot || !onRequestScreenshotPreviews || renderedShots.length === 0) return;
     const needed = renderedShots
       .filter(
         (s) =>
@@ -227,11 +227,11 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     if (needed.length > 0) {
       onRequestScreenshotPreviews(needed);
     }
-  }, [renderedShots, inViewShotPaths, onRequestScreenshotPreviews]);
+  }, [editingShot, renderedShots, inViewShotPaths, onRequestScreenshotPreviews]);
 
   // Progressive infinite scroll: load the next batch smoothly before hitting the bottom
   useEffect(() => {
-    if (!hasMoreShots) return;
+    if (editingShot || !hasMoreShots) return;
     const sentinel = loadMoreRef.current;
     if (!sentinel) return;
     const observer = new IntersectionObserver(
@@ -244,7 +244,7 @@ export const ScreenshotsView = memo(function ScreenshotsView({
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [hasMoreShots, visibleShots.length, renderCount]);
+  }, [editingShot, hasMoreShots, visibleShots.length, renderCount]);
 
   const { marquee, justDraggedRef, handleMarqueeMouseDown } =
     useMarqueeSelection({
@@ -865,7 +865,6 @@ export const ScreenshotsView = memo(function ScreenshotsView({
                         src={`${convertFileSrc(shot.thumbnail_path)}?v=${imgCacheBust}`}
                         alt={shot.name}
                         className="clip-thumb-img"
-                        loading="lazy"
                         decoding="async"
                         draggable={false}
                       />

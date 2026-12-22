@@ -24,6 +24,7 @@ import { SetupScreen } from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
 import { useClampedMenuRef, useDismissContextMenu } from "./hooks/useViewportMenu";
 import { ClipsView } from "./components/ClipsView";
+import { clearClipTracksCache } from "./components/VideoPlayer";
 import { ScreenshotsView } from "./components/ScreenshotsView";
 import { SettingsView } from "./components/SettingsView";
 import { ToastContainer } from "./components/ToastContainer";
@@ -180,6 +181,8 @@ function MainApp() {
   const [enteredApp, setEnteredApp] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>("clips");
   const [windowVisible, setWindowVisible] = useState<boolean>(() => !document.hidden);
+  const windowVisibleRef = useRef<boolean>(windowVisible);
+  windowVisibleRef.current = windowVisible;
   const [captureTotals, setCaptureTotals] = useState<CaptureTotals>(DEFAULT_CAPTURE_TOTALS);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => localStorage.getItem("moment_sidebar_collapsed") === "1"
@@ -600,6 +603,8 @@ function MainApp() {
         }).catch(() => {});
       }
 
+      if (!windowVisibleRef.current) return;
+
       const f = notificationFiltersRef.current;
       const lower = title.toLowerCase();
       if ((variant === "error" || lower.includes("failed")) && !f.errors) return;
@@ -670,6 +675,10 @@ function MainApp() {
   const flushClipPreviewUpdates = useCallback(() => {
     const st = clipPreviewStateRef.current;
     st.flushTimer = null;
+    if (!windowVisibleRef.current) {
+      st.pendingUpdates.clear();
+      return;
+    }
     if (st.pendingUpdates.size === 0) return;
     const batch = new Map(st.pendingUpdates);
     st.pendingUpdates.clear();
@@ -689,6 +698,10 @@ function MainApp() {
   const flushShotPreviewUpdates = useCallback(() => {
     const st = shotPreviewStateRef.current;
     st.flushTimer = null;
+    if (!windowVisibleRef.current) {
+      st.pendingUpdates.clear();
+      return;
+    }
     if (st.pendingUpdates.size === 0) return;
     const batch = new Map(st.pendingUpdates);
     st.pendingUpdates.clear();
@@ -707,9 +720,10 @@ function MainApp() {
   }, []);
 
   const pumpClipPreviewQueue = useCallback(() => {
+    if (!windowVisibleRef.current) return;
     const st = clipPreviewStateRef.current;
     const MAX_CONCURRENCY = 3;
-    while (st.active < MAX_CONCURRENCY && st.queue.length > 0) {
+    while (st.active < MAX_CONCURRENCY && st.queue.length > 0 && windowVisibleRef.current) {
       const path = st.queue.shift()!;
       st.queuedSet.delete(path);
       if (st.inFlight.has(path) || st.done.has(path)) continue;
@@ -717,7 +731,7 @@ function MainApp() {
       st.active += 1;
       invoke<ClipPreview>("prepare_clip_preview", { path })
         .then((preview) => {
-          if (preview.path) {
+          if (preview.path && windowVisibleRef.current) {
             st.pendingUpdates.set(preview.path, preview);
             if (st.flushTimer === null) {
               st.flushTimer = window.setTimeout(flushClipPreviewUpdates, 45);
@@ -729,7 +743,9 @@ function MainApp() {
         })
         .finally(() => {
           st.inFlight.delete(path);
-          st.done.add(path);
+          if (windowVisibleRef.current) {
+            st.done.add(path);
+          }
           st.active -= 1;
           pumpClipPreviewQueue();
         });
@@ -737,9 +753,10 @@ function MainApp() {
   }, [flushClipPreviewUpdates]);
 
   const pumpShotPreviewQueue = useCallback(() => {
+    if (!windowVisibleRef.current) return;
     const st = shotPreviewStateRef.current;
     const MAX_CONCURRENCY = 4;
-    while (st.active < MAX_CONCURRENCY && st.queue.length > 0) {
+    while (st.active < MAX_CONCURRENCY && st.queue.length > 0 && windowVisibleRef.current) {
       const path = st.queue.shift()!;
       st.queuedSet.delete(path);
       if (st.inFlight.has(path) || st.done.has(path)) continue;
@@ -747,7 +764,7 @@ function MainApp() {
       st.active += 1;
       invoke<ScreenshotPreview>("prepare_screenshot_preview", { path })
         .then((preview) => {
-          if (preview.path) {
+          if (preview.path && windowVisibleRef.current) {
             st.pendingUpdates.set(preview.path, preview);
             if (st.flushTimer === null) {
               st.flushTimer = window.setTimeout(flushShotPreviewUpdates, 45);
@@ -759,7 +776,9 @@ function MainApp() {
         })
         .finally(() => {
           st.inFlight.delete(path);
-          st.done.add(path);
+          if (windowVisibleRef.current) {
+            st.done.add(path);
+          }
           st.active -= 1;
           pumpShotPreviewQueue();
         });
@@ -768,6 +787,7 @@ function MainApp() {
 
   const requestClipPreviews = useCallback(
     (paths: string[]) => {
+      if (!windowVisibleRef.current) return;
       const st = clipPreviewStateRef.current;
       let added = false;
       for (const path of paths) {
@@ -787,6 +807,7 @@ function MainApp() {
 
   const requestScreenshotPreviews = useCallback(
     (paths: string[]) => {
+      if (!windowVisibleRef.current) return;
       const st = shotPreviewStateRef.current;
       let added = false;
       for (const path of paths) {
@@ -805,8 +826,10 @@ function MainApp() {
   );
 
   const refreshScreenshots = useCallback(async () => {
+    if (!windowVisibleRef.current) return;
     try {
       const list = await invoke<ScreenshotItem[]>("list_screenshots");
+      if (!windowVisibleRef.current) return;
       const validPaths = new Set(list.map((s) => s.path));
       const st = shotPreviewStateRef.current;
       for (const p of [...st.done]) {
@@ -843,8 +866,10 @@ function MainApp() {
   }, []);
 
   const refreshClips = useCallback(async () => {
+    if (!windowVisibleRef.current) return;
     try {
       const list = await invoke<ClipItem[]>("list_clips");
+      if (!windowVisibleRef.current) return;
       const validPaths = new Set(list.map((c) => c.path));
       const st = clipPreviewStateRef.current;
       for (const p of [...st.done]) {
@@ -1265,6 +1290,83 @@ function MainApp() {
     };
   }, [status.mode, refreshStatus]);
 
+  const unloadMainUiForTray = useCallback(() => {
+    windowVisibleRef.current = false;
+    setWindowVisible(false);
+    closeGlobalMenu();
+
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current.clear();
+    setToasts([]);
+
+    const clipSt = clipPreviewStateRef.current;
+    if (clipSt.flushTimer !== null) {
+      window.clearTimeout(clipSt.flushTimer);
+      clipSt.flushTimer = null;
+    }
+    clipSt.queue.length = 0;
+    clipSt.queuedSet.clear();
+    clipSt.pendingUpdates.clear();
+    clipSt.done.clear();
+
+    const shotSt = shotPreviewStateRef.current;
+    if (shotSt.flushTimer !== null) {
+      window.clearTimeout(shotSt.flushTimer);
+      shotSt.flushTimer = null;
+    }
+    shotSt.queue.length = 0;
+    shotSt.queuedSet.clear();
+    shotSt.pendingUpdates.clear();
+    shotSt.done.clear();
+
+    clearClipTracksCache();
+
+    // Release all media elements & decoded images immediately before unmounting the UI tree.
+    document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
+      try {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+      } catch {
+        // ignore
+      }
+    });
+    document.querySelectorAll<HTMLImageElement>("img").forEach((img) => {
+      try {
+        img.removeAttribute("src");
+      } catch {
+        // ignore
+      }
+    });
+
+    setClips([]);
+    setScreenshots([]);
+    setLibraryMeta({
+      favorites: [],
+      folders: [],
+      folder_items: {},
+      bookmarks: {},
+    });
+  }, [closeGlobalMenu]);
+
+  const reloadMainUiOnShow = useCallback(() => {
+    windowVisibleRef.current = true;
+    setWindowVisible(true);
+    refreshStatus();
+    refreshClips();
+    refreshScreenshots();
+    invoke<LibraryMeta>("get_library_meta")
+      .then((m) => {
+        if (windowVisibleRef.current) setLibraryMeta(m);
+      })
+      .catch(() => {});
+    invoke<CaptureTotals>("get_capture_totals")
+      .then((t) => {
+        if (windowVisibleRef.current) setCaptureTotals(t);
+      })
+      .catch(() => {});
+  }, [refreshStatus, refreshClips, refreshScreenshots]);
+
   useEffect(() => {
     const unlistenPromise = listen<DownloadProgressEvent>(
       "download-progress",
@@ -1307,11 +1409,15 @@ function MainApp() {
       error: string | null;
     }>("shortcut-action", (event) => {
       const p = event.payload;
-      refreshStatus();
+      if (windowVisibleRef.current) {
+        refreshStatus();
+      }
       if (p.action === "replay_saved") {
-        refreshClips();
-        invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
-        invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
+        if (windowVisibleRef.current) {
+          refreshClips();
+          invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
+          invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
+        }
         const fileName = p.detail?.split(/[\\/]/).pop() ?? "Replay saved";
         pushToast(`Replay clip saved (${clipShortcut})`, fileName, "success", undefined, "film");
       } else if (p.action === "recording_started") {
@@ -1323,9 +1429,11 @@ function MainApp() {
           "record"
         );
       } else if (p.action === "recording_stopped") {
-        refreshClips();
-        invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
-        invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
+        if (windowVisibleRef.current) {
+          refreshClips();
+          invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
+          invoke<LibraryMeta>("get_library_meta").then(setLibraryMeta).catch(() => {});
+        }
         pushToast(
           `Recording stopped (${recordShortcut})`,
           p.detail ?? "Saved to your clips library.",
@@ -1359,6 +1467,7 @@ function MainApp() {
     });
 
     const unlistenShotSaved = listen<string>("screenshot-saved", () => {
+      if (!windowVisibleRef.current) return;
       refreshScreenshots();
       refreshStorageSense();
       invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
@@ -1372,7 +1481,9 @@ function MainApp() {
         5000,
         "alert"
       );
-      refreshStorageSense();
+      if (windowVisibleRef.current) {
+        refreshStorageSense();
+      }
     });
 
     const unlistenColorPicked = listen<{
@@ -1387,33 +1498,39 @@ function MainApp() {
     });
 
     const unlistenConfirmExit = listen("confirm-exit-requested", () => {
+      windowVisibleRef.current = true;
+      setWindowVisible(true);
       setConfirmExitOpen(true);
     });
     const unlistenWinVis = listen<boolean>("main-window-visibility", (event) => {
       const visible = Boolean(event.payload);
-      setWindowVisible(visible);
       if (visible) {
-        refreshStatus();
-        refreshClips();
-        refreshScreenshots();
-        invoke<CaptureTotals>("get_capture_totals").then(setCaptureTotals).catch(() => {});
+        reloadMainUiOnShow();
       } else {
-        // Release all media elements and library arrays while hidden in the tray to minimize RAM.
-        document.querySelectorAll<HTMLMediaElement>("video, audio").forEach((el) => {
-          try {
-            el.pause();
-            el.removeAttribute("src");
-            el.load();
-          } catch {
-            // ignore
-          }
-        });
-        setClips([]);
-        setScreenshots([]);
+        unloadMainUiForTray();
       }
     });
 
+    // Safety net: if WebView2 resumes from suspension and becomes visible before/without
+    // receiving the visibility event, restore the main UI automatically.
+    const recoverIfVisible = () => {
+      if (!document.hidden && !windowVisibleRef.current) {
+        getCurrentWindow()
+          .isVisible()
+          .then((v) => {
+            if (v && !windowVisibleRef.current) {
+              reloadMainUiOnShow();
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", recoverIfVisible);
+    window.addEventListener("focus", recoverIfVisible);
+
     return () => {
+      document.removeEventListener("visibilitychange", recoverIfVisible);
+      window.removeEventListener("focus", recoverIfVisible);
       unlistenPromise.then((unlisten) => unlisten());
       unlistenShortcut.then((unlisten) => unlisten());
       unlistenRecorderStatus.then((unlisten) => unlisten());
@@ -1424,7 +1541,7 @@ function MainApp() {
       unlistenConfirmExit.then((unlisten) => unlisten());
       unlistenWinVis.then((unlisten) => unlisten());
     };
-  }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, refreshStorageSense, pushToast, clipShortcut, recordShortcut]);
+  }, [upsertToast, refreshStatus, refreshClips, refreshScreenshots, refreshStorageSense, pushToast, clipShortcut, recordShortcut, reloadMainUiOnShow, unloadMainUiForTray]);
 
   useEffect(() => {
     try {
@@ -1434,12 +1551,15 @@ function MainApp() {
     }
     getCurrentWindow()
       .isVisible()
-      .then((v) => setWindowVisible(Boolean(v)))
+      .then((v) => {
+        if (v) {
+          reloadMainUiOnShow();
+        } else {
+          unloadMainUiForTray();
+        }
+      })
       .catch(() => {});
-    invoke<CaptureTotals>("get_capture_totals")
-      .then(setCaptureTotals)
-      .catch(() => {});
-  }, []);
+  }, [reloadMainUiOnShow, unloadMainUiForTray]);
 
   useEffect(() => {
     if (activeTab === "settings") {
@@ -2783,6 +2903,13 @@ function MainApp() {
       </div>
     </header>
   );
+
+  // When the main window is closed/hidden to the system tray, unmount the entire UI tree
+  // so WebView2 can reclaim DOM, CSS, SVG, and image memory. Secondary overlay/screenshot/tray
+  // windows run in separate windows and remain completely unaffected.
+  if (!windowVisible && !confirmExitOpen) {
+    return null;
+  }
 
   if (!enteredApp) {
     return (

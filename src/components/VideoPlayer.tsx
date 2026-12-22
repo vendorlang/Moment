@@ -104,6 +104,11 @@ export function invalidateClipTracksCache(path: string) {
   trackResultCache.delete(path);
 }
 
+export function clearClipTracksCache() {
+  trackPromiseCache.clear();
+  trackResultCache.clear();
+}
+
 interface VideoPlayerProps {
   clip: ClipItem;
   bookmarks?: number[];

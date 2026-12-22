@@ -323,12 +323,12 @@ export const ClipsView = memo(function ClipsView({
     () => renderedClips.map((c) => c.path),
     [renderedClips]
   );
-  const inViewClipPaths = useVisibleGridPaths(gridRef, renderedClipPaths);
+  const inViewClipPaths = useVisibleGridPaths(gridRef, renderedClipPaths, !playingClip);
   const hasMoreClips = renderCount < visibleClips.length;
 
   // Hydrate thumbnails & durations strictly for cards currently near the viewport
   useEffect(() => {
-    if (!onRequestClipPreviews || renderedClips.length === 0) return;
+    if (playingClip || !onRequestClipPreviews || renderedClips.length === 0) return;
     const needed = renderedClips
       .filter(
         (c) =>
@@ -339,11 +339,11 @@ export const ClipsView = memo(function ClipsView({
     if (needed.length > 0) {
       onRequestClipPreviews(needed);
     }
-  }, [renderedClips, inViewClipPaths, onRequestClipPreviews]);
+  }, [playingClip, renderedClips, inViewClipPaths, onRequestClipPreviews]);
 
   // Progressive infinite scroll: load the next batch smoothly before hitting the bottom
   useEffect(() => {
-    if (!hasMoreClips) return;
+    if (playingClip || !hasMoreClips) return;
     const sentinel = loadMoreRef.current;
     if (!sentinel) return;
     const observer = new IntersectionObserver(
@@ -356,7 +356,7 @@ export const ClipsView = memo(function ClipsView({
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [hasMoreClips, visibleClips.length, renderCount]);
+  }, [playingClip, hasMoreClips, visibleClips.length, renderCount]);
 
   const { marquee, justDraggedRef, handleMarqueeMouseDown } =
     useMarqueeSelection({
@@ -1034,7 +1034,6 @@ export const ClipsView = memo(function ClipsView({
                         src={convertFileSrc(clip.thumbnail_path)}
                         alt={clip.name}
                         className="clip-thumb-img"
-                        loading="lazy"
                         decoding="async"
                         draggable={false}
                       />
