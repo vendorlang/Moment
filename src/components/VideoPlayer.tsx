@@ -112,6 +112,10 @@ export function clearClipTracksCache() {
 interface VideoPlayerProps {
   clip: ClipItem;
   bookmarks?: number[];
+  initialTime?: number;
+  initialPaused?: boolean;
+  onPlaybackTimeChange?: (secs: number) => void;
+  onBusyChange?: (busy: boolean) => void;
   onUpdateBookmarks?: (timestamps: number[]) => void;
   onCopyClip?: () => void;
   onExported?: (result: ExportClipResult, kind: "discord" | "gif") => void;
@@ -245,6 +249,10 @@ function WaveformCanvas({ peaks, loading = false }: { peaks: number[]; loading?:
 export function VideoPlayer({
   clip,
   bookmarks = [],
+  initialTime,
+  initialPaused = false,
+  onPlaybackTimeChange,
+  onBusyChange,
   onUpdateBookmarks,
   onCopyClip,
   onExported,
@@ -289,7 +297,8 @@ export function VideoPlayer({
   });
   const [videoReady, setVideoReady] = useState(false);
   const [separatedAudioLatched, setSeparatedAudioLatched] = useState(false);
-  const userPausedRef = useRef(false);
+  const userPausedRef = useRef(Boolean(initialPaused));
+  const appliedInitialTimeRef = useRef(false);
   const [dragMode, setDragMode] = useState<"scrub" | "start" | "end" | "window" | null>(
     null
   );
@@ -301,6 +310,13 @@ export function VideoPlayer({
   const [savingSnip, setSavingSnip] = useState(false);
   const [exportingLabel, setExportingLabel] = useState<string | null>(null);
   const [snipError, setSnipError] = useState<string | null>(null);
+
+  useEffect(() => {
+    onBusyChange?.(savingSnip || Boolean(exportingLabel));
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [savingSnip, exportingLabel, onBusyChange]);
   const [reloadVersion, setReloadVersion] = useState(0);
   const [loopEnabled, setLoopEnabled] = useState(true);
   const [motionBlur, setMotionBlur] = useState<"off" | "light" | "strong">("off");
@@ -1713,7 +1729,7 @@ export function VideoPlayer({
                 key={`${clip.path}-${reloadVersion}`}
                 src={`${convertFileSrc(clip.path)}?v=${reloadVersion}`}
                 poster={clip.thumbnail_path ? convertFileSrc(clip.thumbnail_path) : undefined}
-                autoPlay
+                autoPlay={!initialPaused}
                 playsInline
                 preload="auto"
                 muted={useSeparatedAudio}
@@ -1724,6 +1740,19 @@ export function VideoPlayer({
                   if (Number.isFinite(d) && d > 0) {
                     setDuration(d);
                     setTrimEnd(d);
+                    if (
+                      !appliedInitialTimeRef.current &&
+                      typeof initialTime === "number" &&
+                      Number.isFinite(initialTime) &&
+                      initialTime > 0 &&
+                      initialTime < d
+                    ) {
+                      appliedInitialTimeRef.current = true;
+                      e.currentTarget.currentTime = initialTime;
+                      setDisplayTime(initialTime);
+                      updateVisualPlayhead(initialTime, d);
+                      onPlaybackTimeChange?.(initialTime);
+                    }
                   }
                 }}
                 onLoadedData={() => {
@@ -1747,6 +1776,7 @@ export function VideoPlayer({
                 onPause={() => {
                   setPlaying(false);
                   if (videoRef.current) {
+                    onPlaybackTimeChange?.(videoRef.current.currentTime);
                     syncBgVideo(videoRef.current.currentTime, false);
                     if (useSeparatedAudio) {
                       syncAllAudioTo(videoRef.current.currentTime, false);
@@ -1755,6 +1785,7 @@ export function VideoPlayer({
                 }}
                 onTimeUpdate={(e) => {
                   const t = e.currentTarget.currentTime;
+                  onPlaybackTimeChange?.(t);
                   if (isBlurBgMode) syncBgVideo(t);
                   if (!useSeparatedAudio) return;
                   // Only correct separated audio drift if >350ms to avoid micro-stutters

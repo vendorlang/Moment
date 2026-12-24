@@ -27,7 +27,7 @@ import { useClampedMenuRef, useDismissContextMenu } from "./hooks/useViewportMen
 import { ClipsView } from "./components/ClipsView";
 import { clearClipTracksCache } from "./components/VideoPlayer";
 import { ScreenshotsView } from "./components/ScreenshotsView";
-import { SettingsView } from "./components/SettingsView";
+import { SettingsView, type SettingsCategory } from "./components/SettingsView";
 import { ToastContainer } from "./components/ToastContainer";
 import { TooltipLayer } from "./components/TooltipLayer";
 import { OverlayToastWindow } from "./components/OverlayToastWindow";
@@ -55,6 +55,34 @@ import type {
 import "./App.css";
 
 type Tab = "clips" | "screenshots";
+
+interface MainUiSnapshot {
+  activeTab: Tab;
+  settingsOpen: boolean;
+  settingsCategory: SettingsCategory;
+  clipsActiveView: string;
+  playingClipPath: string | null;
+  playingClipTime: number;
+  screenshotsActiveView: string;
+  viewingScreenshotPath: string | null;
+  editingScreenshotPath: string | null;
+  clipsScrollTop: number;
+  screenshotsScrollTop: number;
+}
+
+const DEFAULT_UI_SNAPSHOT: MainUiSnapshot = {
+  activeTab: "clips",
+  settingsOpen: false,
+  settingsCategory: "capture",
+  clipsActiveView: "all",
+  playingClipPath: null,
+  playingClipTime: 0,
+  screenshotsActiveView: "all",
+  viewingScreenshotPath: null,
+  editingScreenshotPath: null,
+  clipsScrollTop: 0,
+  screenshotsScrollTop: 0,
+};
 
 const DEFAULT_CAPTURE_TOTALS: CaptureTotals = {
   total_clips_captured: 0,
@@ -188,6 +216,18 @@ function MainApp() {
   const [windowVisible, setWindowVisible] = useState<boolean>(() => !document.hidden);
   const windowVisibleRef = useRef<boolean>(windowVisible);
   windowVisibleRef.current = windowVisible;
+  const activeTabRef = useRef<Tab>(activeTab);
+  activeTabRef.current = activeTab;
+  const mainContentRef = useRef<HTMLElement | null>(null);
+  const uiSnapshotRef = useRef<MainUiSnapshot>({ ...DEFAULT_UI_SNAPSHOT });
+  const [restoredSnapshot, setRestoredSnapshot] = useState<MainUiSnapshot>(() => ({
+    ...DEFAULT_UI_SNAPSHOT,
+  }));
+  const pendingScrollRestoreRef = useRef<number | null>(null);
+  const [clipsLoaded, setClipsLoaded] = useState(false);
+  const [screenshotsLoaded, setScreenshotsLoaded] = useState(false);
+  const [editorBusy, setEditorBusy] = useState(false);
+  const [editingScreenshotActive, setEditingScreenshotActive] = useState(false);
   const [captureTotals, setCaptureTotals] = useState<CaptureTotals>(DEFAULT_CAPTURE_TOTALS);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
     () => localStorage.getItem("moment_sidebar_collapsed") === "1"
@@ -865,6 +905,7 @@ function MainApp() {
           };
         });
       });
+      setScreenshotsLoaded(true);
     } catch {
       // ignore
     }
@@ -900,6 +941,7 @@ function MainApp() {
           };
         });
       });
+      setClipsLoaded(true);
     } catch {
       // Ignore if clips folder isn't ready yet
     }
@@ -1386,9 +1428,85 @@ function MainApp() {
     };
   }, [status.mode, refreshStatus]);
 
+  useEffect(() => {
+    uiSnapshotRef.current.activeTab = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    uiSnapshotRef.current.settingsOpen = settingsOpen && !settingsClosing;
+  }, [settingsOpen, settingsClosing]);
+
+  useEffect(() => {
+    const keepAlive =
+      downloading ||
+      installingUpdate ||
+      hasUnsavedCaptureChanges ||
+      savingCapture ||
+      editorBusy ||
+      editingScreenshotActive;
+    invoke("set_main_ui_keep_alive", { keepAlive }).catch(() => {});
+  }, [
+    downloading,
+    installingUpdate,
+    hasUnsavedCaptureChanges,
+    savingCapture,
+    editorBusy,
+    editingScreenshotActive,
+  ]);
+
+  const handleClipsActiveViewChange = useCallback((view: string) => {
+    uiSnapshotRef.current.clipsActiveView = view;
+  }, []);
+
+  const handlePlayingClipChange = useCallback((path: string | null) => {
+    uiSnapshotRef.current.playingClipPath = path;
+  }, []);
+
+  const handlePlayingClipTimeChange = useCallback((secs: number) => {
+    if (Number.isFinite(secs) && secs >= 0) {
+      uiSnapshotRef.current.playingClipTime = secs;
+    }
+  }, []);
+
+  const handleScreenshotsActiveViewChange = useCallback((view: string) => {
+    uiSnapshotRef.current.screenshotsActiveView = view;
+  }, []);
+
+  const handleViewingShotChange = useCallback((path: string | null) => {
+    uiSnapshotRef.current.viewingScreenshotPath = path;
+  }, []);
+
+  const handleEditingShotChange = useCallback((path: string | null) => {
+    uiSnapshotRef.current.editingScreenshotPath = path;
+    setEditingScreenshotActive(Boolean(path));
+  }, []);
+
+  const handleSettingsCategoryChange = useCallback((category: SettingsCategory) => {
+    uiSnapshotRef.current.settingsCategory = category;
+  }, []);
+
   const unloadMainUiForTray = useCallback(() => {
+    // Capture live scroll position and active video playback position BEFORE clearing DOM/media.
+    const scrollEl = mainContentRef.current;
+    if (scrollEl) {
+      if (activeTabRef.current === "clips") {
+        uiSnapshotRef.current.clipsScrollTop = scrollEl.scrollTop;
+      } else {
+        uiSnapshotRef.current.screenshotsScrollTop = scrollEl.scrollTop;
+      }
+    }
+    const activeVideo = document.querySelector<HTMLVideoElement>("video.clip-video");
+    if (activeVideo && Number.isFinite(activeVideo.currentTime)) {
+      uiSnapshotRef.current.playingClipTime = activeVideo.currentTime;
+    }
+    const snapCopy: MainUiSnapshot = { ...uiSnapshotRef.current };
+    setRestoredSnapshot(snapCopy);
+    invoke("save_main_ui_snapshot", { snapshot: JSON.stringify(snapCopy) }).catch(() => {});
+
     windowVisibleRef.current = false;
     setWindowVisible(false);
+    setClipsLoaded(false);
+    setScreenshotsLoaded(false);
     closeGlobalMenu();
 
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -1445,23 +1563,48 @@ function MainApp() {
     });
   }, [closeGlobalMenu]);
 
-  const reloadMainUiOnShow = useCallback(() => {
-    windowVisibleRef.current = true;
-    setWindowVisible(true);
-    refreshStatus();
-    refreshClips();
-    refreshScreenshots();
-    invoke<LibraryMeta>("get_library_meta")
-      .then((m) => {
-        if (windowVisibleRef.current) setLibraryMeta(m);
-      })
-      .catch(() => {});
-    invoke<CaptureTotals>("get_capture_totals")
-      .then((t) => {
-        if (windowVisibleRef.current) setCaptureTotals(t);
-      })
-      .catch(() => {});
-  }, [refreshStatus, refreshClips, refreshScreenshots]);
+  const reloadMainUiOnShow = useCallback(
+    (force = false) => {
+      if (!force && windowVisibleRef.current) return;
+      const snapCopy: MainUiSnapshot = { ...uiSnapshotRef.current };
+      setRestoredSnapshot(snapCopy);
+      pendingScrollRestoreRef.current =
+        snapCopy.activeTab === "clips" ? snapCopy.clipsScrollTop : snapCopy.screenshotsScrollTop;
+      windowVisibleRef.current = true;
+      setWindowVisible(true);
+      refreshStatus();
+      refreshClips();
+      refreshScreenshots();
+      invoke<LibraryMeta>("get_library_meta")
+        .then((m) => {
+          if (windowVisibleRef.current) setLibraryMeta(m);
+        })
+        .catch(() => {});
+      invoke<CaptureTotals>("get_capture_totals")
+        .then((t) => {
+          if (windowVisibleRef.current) setCaptureTotals(t);
+        })
+        .catch(() => {});
+    },
+    [refreshStatus, refreshClips, refreshScreenshots]
+  );
+
+  // Restore saved scroll offset cleanly once the active library list has hydrated.
+  useEffect(() => {
+    if (!windowVisible) return;
+    const targetScroll = pendingScrollRestoreRef.current;
+    if (targetScroll === null) return;
+    const ready = activeTab === "clips" ? clipsLoaded : screenshotsLoaded;
+    if (!ready) return;
+    pendingScrollRestoreRef.current = null;
+    if (targetScroll > 0) {
+      requestAnimationFrame(() => {
+        if (mainContentRef.current) {
+          mainContentRef.current.scrollTop = targetScroll;
+        }
+      });
+    }
+  }, [windowVisible, activeTab, clipsLoaded, screenshotsLoaded]);
 
   useEffect(() => {
     const unlistenPromise = listen<DownloadProgressEvent>(
@@ -1618,13 +1761,14 @@ function MainApp() {
     });
 
     // Safety net: if WebView2 resumes from suspension and becomes visible before/without
-    // receiving the visibility event, restore the main UI automatically.
+    // receiving the visibility event, restore the main UI immediately on any visibility,
+    // focus, or input event.
     const recoverIfVisible = () => {
-      if (!document.hidden && !windowVisibleRef.current) {
-        getCurrentWindow()
-          .isVisible()
-          .then((v) => {
-            if (v && !windowVisibleRef.current) {
+      if (!windowVisibleRef.current) {
+        const win = getCurrentWindow();
+        Promise.all([win.isVisible(), win.isMinimized()])
+          .then(([visible, minimized]) => {
+            if (visible && !minimized && !windowVisibleRef.current) {
               reloadMainUiOnShow();
             }
           })
@@ -1633,10 +1777,14 @@ function MainApp() {
     };
     document.addEventListener("visibilitychange", recoverIfVisible);
     window.addEventListener("focus", recoverIfVisible);
+    window.addEventListener("pointermove", recoverIfVisible);
+    window.addEventListener("keydown", recoverIfVisible);
 
     return () => {
       document.removeEventListener("visibilitychange", recoverIfVisible);
       window.removeEventListener("focus", recoverIfVisible);
+      window.removeEventListener("pointermove", recoverIfVisible);
+      window.removeEventListener("keydown", recoverIfVisible);
       unlistenPromise.then((unlisten) => unlisten());
       unlistenShortcut.then((unlisten) => unlisten());
       unlistenRecorderStatus.then((unlisten) => unlisten());
@@ -1655,16 +1803,74 @@ function MainApp() {
     } catch {
       // ignore
     }
-    getCurrentWindow()
-      .isVisible()
-      .then((v) => {
-        if (v) {
-          reloadMainUiOnShow();
-        } else {
-          unloadMainUiForTray();
+    const win = getCurrentWindow();
+    Promise.all([
+      invoke<{
+        snapshot: string | null;
+        pending_nav: string | null;
+        already_booted: boolean;
+        show_on_ready: boolean;
+        should_be_visible: boolean;
+      }>("get_main_ui_bootstrap").catch(() => ({
+        snapshot: null,
+        pending_nav: null,
+        already_booted: false,
+        show_on_ready: false,
+        should_be_visible: true,
+      })),
+      win.isVisible().catch(() => true),
+      win.isMinimized().catch(() => false),
+    ]).then(([boot, visible, minimized]) => {
+      if (boot.already_booted) {
+        // Window was recreated after full tray WebView2 teardown: don't auto-restart a manually
+        // stopped replay buffer or re-run the startup auto-update check.
+        autoStartedBufferRef.current = true;
+        autoCheckedUpdatesRef.current = true;
+      }
+
+      if (boot.snapshot) {
+        try {
+          const parsed = JSON.parse(boot.snapshot) as Partial<MainUiSnapshot>;
+          const merged: MainUiSnapshot = {
+            ...DEFAULT_UI_SNAPSHOT,
+            ...parsed,
+            activeTab: parsed.activeTab === "screenshots" ? "screenshots" : "clips",
+          };
+          uiSnapshotRef.current = merged;
+          setRestoredSnapshot(merged);
+          setActiveTab(merged.activeTab);
+          if (merged.settingsOpen) {
+            setSettingsOpen(true);
+          }
+        } catch {
+          // ignore corrupt snapshot
         }
-      })
-      .catch(() => {});
+      }
+
+      if (boot.pending_nav) {
+        setEnteredApp(true);
+        if (boot.pending_nav === "settings") {
+          uiSnapshotRef.current.settingsOpen = true;
+          setSettingsOpen(true);
+        } else if (boot.pending_nav === "clips" || boot.pending_nav === "screenshots") {
+          uiSnapshotRef.current.settingsOpen = false;
+          uiSnapshotRef.current.activeTab = boot.pending_nav;
+          setSettingsOpen(false);
+          setActiveTab(boot.pending_nav);
+        }
+      }
+
+      // Trust Rust's authoritative `should_be_visible` flag (plus `show_on_ready`) so cold start
+      // never races against `tauri.conf.json`'s initial `visible: false` and renders blank.
+      if (boot.show_on_ready || boot.should_be_visible || (visible && !minimized)) {
+        reloadMainUiOnShow(true);
+        if (boot.show_on_ready) {
+          invoke("show_main_window_ready").catch(() => {});
+        }
+      } else {
+        unloadMainUiForTray();
+      }
+    });
   }, [reloadMainUiOnShow, unloadMainUiForTray]);
 
   useEffect(() => {
@@ -3226,13 +3432,21 @@ function MainApp() {
       </aside>
 
       <div className="main-stage has-bottom-fade">
-        <main className="main-content">
+        <main className="main-content" ref={mainContentRef}>
         {windowVisible && activeTab === "clips" && (
           <div className="tab-pane">
             <ClipsView
               report={report}
               status={status}
               clips={clips}
+              clipsLoaded={clipsLoaded}
+              initialActiveView={restoredSnapshot.clipsActiveView}
+              onActiveViewChange={handleClipsActiveViewChange}
+              restorePlayingClipPath={restoredSnapshot.playingClipPath}
+              restorePlayingClipTime={restoredSnapshot.playingClipTime}
+              onPlayingClipChange={handlePlayingClipChange}
+              onPlayingClipTimeChange={handlePlayingClipTimeChange}
+              onEditorBusyChange={setEditorBusy}
               totalClipsCaptured={captureTotals.total_clips_captured}
               libraryMeta={libraryMeta}
               onToggleFavorite={handleToggleFavorite}
@@ -3296,6 +3510,13 @@ function MainApp() {
             <ScreenshotsView
               report={report}
               screenshots={screenshots}
+              screenshotsLoaded={screenshotsLoaded}
+              initialActiveView={restoredSnapshot.screenshotsActiveView}
+              onActiveViewChange={handleScreenshotsActiveViewChange}
+              restoreViewingPath={restoredSnapshot.viewingScreenshotPath}
+              restoreEditingPath={restoredSnapshot.editingScreenshotPath}
+              onViewingChange={handleViewingShotChange}
+              onEditingChange={handleEditingShotChange}
               totalScreenshotsCaptured={captureTotals.total_screenshots_captured}
               libraryMeta={libraryMeta}
               onToggleFavorite={handleToggleFavorite}
@@ -3488,6 +3709,8 @@ function MainApp() {
               onCancelCaptureChanges={handleCancelCaptureSettings}
               onClose={() => requestCloseSettings()}
               unsavedShakeKey={unsavedShakeKey}
+              initialCategory={restoredSnapshot.settingsCategory}
+              onCategoryChange={handleSettingsCategoryChange}
             />
           </div>
         </div>

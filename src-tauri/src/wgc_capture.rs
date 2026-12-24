@@ -1,9 +1,9 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use windows::core::Interface;
-use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::core::{w, Interface};
+use windows::Win32::Foundation::{HANDLE, HMODULE, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
@@ -13,8 +13,12 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIKeyedMutex, IDXGIResource,
-    DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIDevice1, IDXGIFactory1, IDXGIKeyedMutex,
+    IDXGIResource, DXGI_ADAPTER_FLAG_SOFTWARE,
+};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentThread,
+    SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
 };
 use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
@@ -25,12 +29,14 @@ use windows_capture::settings::{
     MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 
-/// Shared keyed-mutex BGRA texture owned by `GpuContext` that can be dynamically resized
-/// whenever the captured display changes resolution mid-clip (e.g. launching a stretched game).
+/// Ping-pong double-buffered keyed-mutex BGRA textures owned by `GpuContext`.
+/// WGC always copies into the back slot (`1 - latest_idx`) while the encoder's VideoProcessor
+/// reads from `latest_idx`, eliminating cross-device keyed-mutex contention at 144Hz-360Hz and
+/// under 99% GPU game load. Dynamically resized whenever display resolution changes mid-clip.
 pub struct SharedGpuTexture {
-    pub shared: ID3D11Texture2D,
-    pub keyed: IDXGIKeyedMutex,
-    pub handle: usize,
+    pub shared: [ID3D11Texture2D; 2],
+    pub keyed: [IDXGIKeyedMutex; 2],
+    pub handles: [usize; 2],
     pub width: u32,
     pub height: u32,
     pub generation: u64,
@@ -38,44 +44,72 @@ pub struct SharedGpuTexture {
 unsafe impl Send for SharedGpuTexture {}
 
 /// Zero-copy GPU capture context: frames stay in VRAM and go straight to the hardware encoder.
-/// The WGC device copies each frame into a keyed-mutex shared texture owned by this
-/// (video-capable) device; the recorder's D3D11 VideoProcessor converts & scales it into NV12.
+/// The WGC device copies each frame into the back keyed-mutex shared texture owned by this
+/// (video-capable) device; the recorder's D3D11 VideoProcessor converts & scales the front slot into NV12.
 pub struct GpuContext {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
     pub shared_slot: Mutex<SharedGpuTexture>,
+    pub latest_idx: AtomicUsize,
 }
 unsafe impl Send for GpuContext {}
 unsafe impl Sync for GpuContext {}
 
+fn make_shared_pair(
+    device: &ID3D11Device,
+    w: u32,
+    h: u32,
+) -> windows::core::Result<([ID3D11Texture2D; 2], [IDXGIKeyedMutex; 2], [usize; 2])> {
+    let s0 = make_texture(device, w, h, true)?;
+    let k0: IDXGIKeyedMutex = s0.cast()?;
+    let r0: IDXGIResource = s0.cast()?;
+    let h0 = unsafe { r0.GetSharedHandle()? }.0 as usize;
+
+    let s1 = make_texture(device, w, h, true)?;
+    let k1: IDXGIKeyedMutex = s1.cast()?;
+    let r1: IDXGIResource = s1.cast()?;
+    let h1 = unsafe { r1.GetSharedHandle()? }.0 as usize;
+
+    Ok(([s0, s1], [k0, k1], [h0, h1]))
+}
+
 impl GpuContext {
-    /// Ensures the shared VRAM texture matches `(w, h)`. If the display resolution changed
-    /// mid-capture, allocates a new keyed-mutex shared texture and increments `gen`.
-    pub fn ensure_shared_size(&self, w: u32, h: u32) -> windows::core::Result<(usize, u64)> {
+    /// Ensures both shared VRAM textures match `(w, h)`. If the display resolution changed
+    /// mid-capture, allocates a new ping-pong pair and increments `generation`.
+    pub fn ensure_shared_size(&self, w: u32, h: u32) -> windows::core::Result<([usize; 2], u64)> {
         let w = w.max(2);
         let h = h.max(2);
         let mut slot = self.shared_slot.lock().unwrap_or_else(|e| e.into_inner());
         if slot.width == w && slot.height == h {
-            return Ok((slot.handle, slot.generation));
+            return Ok((slot.handles, slot.generation));
         }
-        let shared = make_texture(&self.device, w, h, true)?;
-        let keyed: IDXGIKeyedMutex = shared.cast()?;
-        let res: IDXGIResource = shared.cast()?;
-        let handle = unsafe { res.GetSharedHandle()? }.0 as usize;
+        let (shared, keyed, handles) = make_shared_pair(&self.device, w, h)?;
         slot.shared = shared;
         slot.keyed = keyed;
-        slot.handle = handle;
+        slot.handles = handles;
         slot.width = w;
         slot.height = h;
         slot.generation += 1;
-        Ok((handle, slot.generation))
+        self.latest_idx.store(0, Ordering::Release);
+        Ok((handles, slot.generation))
     }
 
-    pub fn snapshot_shared(&self) -> (ID3D11Texture2D, IDXGIKeyedMutex, u32, u32, u64) {
+    pub fn snapshot_shared(
+        &self,
+    ) -> (
+        [ID3D11Texture2D; 2],
+        [IDXGIKeyedMutex; 2],
+        usize,
+        u32,
+        u32,
+        u64,
+    ) {
         let slot = self.shared_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let latest = self.latest_idx.load(Ordering::Acquire) & 1;
         (
-            slot.shared.clone(),
-            slot.keyed.clone(),
+            [slot.shared[0].clone(), slot.shared[1].clone()],
+            [slot.keyed[0].clone(), slot.keyed[1].clone()],
+            latest,
             slot.width,
             slot.height,
             slot.generation,
@@ -196,19 +230,31 @@ fn create_gpu(
             let context = context.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
             let mt: ID3D11Multithread = device.cast()?;
             let _ = mt.SetMultithreadProtected(true);
-            let shared = make_texture(&device, width, height, true)?;
-            let keyed: IDXGIKeyedMutex = shared.cast()?;
-            let res: IDXGIResource = shared.cast()?;
-            let handle = res.GetSharedHandle()?.0 as usize;
+            // Elevate WDDM GPU scheduling priority (like OBS) so our lightweight NV12 blit and
+            // hardware encode aren't starved when a game runs at 99-100% GPU utilization.
+            if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+                if dxgi_dev.SetGPUThreadPriority(5).is_err() {
+                    let _ = dxgi_dev.SetGPUThreadPriority(1);
+                }
+            }
+            if let Ok(dxgi_dev1) = device.cast::<IDXGIDevice1>() {
+                let _ = dxgi_dev1.SetMaximumFrameLatency(1);
+            }
+            let (shared, keyed, handles) = make_shared_pair(&device, width, height)?;
             let shared_slot = Mutex::new(SharedGpuTexture {
                 shared,
                 keyed,
-                handle,
+                handles,
                 width,
                 height,
                 generation: 1,
             });
-            Ok(GpuContext { device, context, shared_slot })
+            Ok(GpuContext {
+                device,
+                context,
+                shared_slot,
+                latest_idx: AtomicUsize::new(0),
+            })
         }
 }
 
@@ -230,8 +276,8 @@ struct HandlerFlags {
 
 struct WgcGpuTarget {
     ctx: ID3D11DeviceContext,
-    shared: ID3D11Texture2D,
-    keyed: IDXGIKeyedMutex,
+    shared: [ID3D11Texture2D; 2],
+    keyed: [IDXGIKeyedMutex; 2],
     width: u32,
     height: u32,
     generation: u64,
@@ -295,30 +341,37 @@ impl GraphicsCaptureApiHandler for WgcHandler {
 
             if needs_reopen {
                 // Display resolution changed mid-capture (e.g. stretched fullscreen game or
-                // Windows display settings change): resize the shared VRAM texture so we keep
+                // Windows display settings change): resize both shared VRAM textures so we keep
                 // capturing live frames instead of dropping or faulting D3D11.
                 self.gpu_state = None;
-                let Ok((handle, generation)) = gpu_ctx.ensure_shared_size(src_desc.Width, src_desc.Height) else {
+                let Ok((handles, generation)) =
+                    gpu_ctx.ensure_shared_size(src_desc.Width, src_desc.Height)
+                else {
                     return Ok(());
                 };
                 let open_res = (|| -> windows::core::Result<WgcGpuTarget> {
                     let dev = unsafe { src.GetDevice()? };
                     let ctx = unsafe { dev.GetImmediateContext()? };
-                    let mut opened: Option<ID3D11Texture2D> = None;
-                    unsafe {
-                        dev.OpenSharedResource(
-                            HANDLE(handle as *mut std::ffi::c_void),
-                            &mut opened,
-                        )?;
-                    }
-                    let shared = opened.ok_or_else(|| {
-                        windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
-                    })?;
-                    let keyed: IDXGIKeyedMutex = shared.cast()?;
+                    let open_one = |h: usize| -> windows::core::Result<(ID3D11Texture2D, IDXGIKeyedMutex)> {
+                        let mut opened: Option<ID3D11Texture2D> = None;
+                        unsafe {
+                            dev.OpenSharedResource(
+                                HANDLE(h as *mut std::ffi::c_void),
+                                &mut opened,
+                            )?;
+                        }
+                        let shared = opened.ok_or_else(|| {
+                            windows::core::Error::from(windows::Win32::Foundation::E_FAIL)
+                        })?;
+                        let keyed: IDXGIKeyedMutex = shared.cast()?;
+                        Ok((shared, keyed))
+                    };
+                    let (s0, k0) = open_one(handles[0])?;
+                    let (s1, k1) = open_one(handles[1])?;
                     Ok(WgcGpuTarget {
                         ctx,
-                        shared,
-                        keyed,
+                        shared: [s0, s1],
+                        keyed: [k0, k1],
                         width: src_desc.Width,
                         height: src_desc.Height,
                         generation,
@@ -332,14 +385,30 @@ impl GraphicsCaptureApiHandler for WgcHandler {
 
             if let Some(target) = self.gpu_state.as_ref() {
                 let _ = target.generation;
-                unsafe {
-                    if target.keyed.AcquireSync(0, 20).is_ok() {
-                        target.ctx.CopyResource(&target.shared, src);
-                        let _ = target.keyed.ReleaseSync(0);
-                        target.ctx.Flush();
-                    } else {
-                        return Ok(());
+                // Write into the back slot so the encoder reading `latest_idx` never stalls us.
+                let write_idx = 1 - (gpu_ctx.latest_idx.load(Ordering::Acquire) & 1);
+                let copy_res = unsafe {
+                    match target.keyed[write_idx].AcquireSync(0, 20) {
+                        Ok(()) => {
+                            target.ctx.CopyResource(&target.shared[write_idx], src);
+                            let _ = target.keyed[write_idx].ReleaseSync(0);
+                            target.ctx.Flush();
+                            gpu_ctx.latest_idx.store(write_idx, Ordering::Release);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
                     }
+                };
+                if let Err(e) = copy_res {
+                    // On non-timeout D3D11 errors (e.g. driver reset / invalidated shared handle),
+                    // drop our opened handles so the next frame automatically re-opens cleanly.
+                    let code = e.code();
+                    let is_timeout = code == windows::core::HRESULT(WAIT_TIMEOUT.0 as i32)
+                        || code == windows::core::HRESULT::from_win32(WAIT_TIMEOUT.0);
+                    if !is_timeout {
+                        self.gpu_state = None;
+                    }
+                    return Ok(());
                 }
             }
 
@@ -443,7 +512,6 @@ impl WgcFrameSource {
         want_gpu: bool,
         monitor_index: Option<usize>,
         gpu_index: Option<u32>,
-        target_fps: u32,
     ) -> Result<Self, String> {
         let monitor = monitor_index
             .and_then(|idx| Monitor::from_index(idx).ok())
@@ -490,6 +558,12 @@ impl WgcFrameSource {
         let mut initial_monitor = Some(monitor);
 
         let capture_thread = thread::spawn(move || {
+            // Prioritize the WGC capture loop with MMCSS so CPU-heavy games never delay frames.
+            let mut mmcss_task = 0u32;
+            let mmcss = unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                AvSetMmThreadCharacteristicsW(w!("Capture"), &mut mmcss_task).ok()
+            };
             while !stop_cap.load(Ordering::Relaxed) {
                 let mon = initial_monitor.take().or_else(|| {
                     monitor_index
@@ -510,24 +584,17 @@ impl WgcFrameSource {
                     gpu_ctx: gpu_cap.clone(),
                 };
 
-                // Throttle WGC compositor capture callbacks to match target FPS so 144Hz/240Hz/360Hz
-                // displays don't perform 3x-6x redundant D3D11 CopyResource + Flush calls per second.
-                let min_interval = if target_fps > 0 && target_fps <= 144 {
-                    let frame_us = 1_000_000u64 / (target_fps as u64);
-                    // Leave a small 1.2ms margin so we never miss a capture tick due to DWM phase.
-                    MinimumUpdateIntervalSettings::Custom(Duration::from_micros(
-                        frame_us.saturating_sub(1200).max(2000),
-                    ))
-                } else {
-                    MinimumUpdateIntervalSettings::Default
-                };
-
+                // Never set a custom MinUpdateInterval near 1/target_fps: DWM quantizes capture
+                // ticks to integer monitor refreshes (e.g. on 144Hz @ 60fps, 2 refreshes = 13.89ms
+                // gets skipped to 3 refreshes = 20.83ms = 48fps!), causing constant micro-stutters
+                // on 144Hz/165Hz/VRR displays. Default delivers every dirty frame with zero cadence
+                // aliasing and 0 callbacks/sec on a static screen.
                 let settings = Settings::new(
                     mon,
                     CursorCaptureSettings::Default,
                     DrawBorderSettings::WithoutBorder,
                     SecondaryWindowSettings::Default,
-                    min_interval,
+                    MinimumUpdateIntervalSettings::Default,
                     DirtyRegionSettings::Default,
                     ColorFormat::Bgra8,
                     flags,
@@ -543,6 +610,11 @@ impl WgcFrameSource {
                         }
                         thread::sleep(Duration::from_millis(12));
                     }
+                }
+            }
+            if let Some(h) = mmcss {
+                unsafe {
+                    let _ = AvRevertMmThreadCharacteristics(h);
                 }
             }
         });

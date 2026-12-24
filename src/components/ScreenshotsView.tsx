@@ -61,6 +61,13 @@ interface ScreenshotsViewProps {
   onCopyScreenshot: (name: string) => void;
   onScreenshotEdited: (newPath: string, replaced: boolean) => void;
   actionError: string | null;
+  screenshotsLoaded?: boolean;
+  initialActiveView?: string;
+  onActiveViewChange?: (view: string) => void;
+  restoreViewingPath?: string | null;
+  restoreEditingPath?: string | null;
+  onViewingChange?: (path: string | null) => void;
+  onEditingChange?: (path: string | null) => void;
 }
 
 type ContextMenuState =
@@ -101,12 +108,68 @@ export const ScreenshotsView = memo(function ScreenshotsView({
   onCopyScreenshot,
   onScreenshotEdited,
   actionError,
+  screenshotsLoaded = true,
+  initialActiveView = "all",
+  onActiveViewChange,
+  restoreViewingPath = null,
+  restoreEditingPath = null,
+  onViewingChange,
+  onEditingChange,
 }: ScreenshotsViewProps) {
   const [viewingShot, setViewingShot] = useState<ScreenshotItem | null>(null);
   const [editingShot, setEditingShot] = useState<ScreenshotItem | null>(null);
+  const attemptedRestoreShotRef = useRef(false);
   const [detailsShot, setDetailsShot] = useState<ScreenshotItem | null>(null);
   const [imgCacheBust, setImgCacheBust] = useState(0);
-  const [activeView, setActiveView] = useState<"all" | "favorites" | string>("all");
+  const [activeView, setActiveView] = useState<"all" | "favorites" | string>(
+    () => initialActiveView || "all"
+  );
+
+  useEffect(() => {
+    onActiveViewChange?.(activeView);
+  }, [activeView, onActiveViewChange]);
+
+  useEffect(() => {
+    if (attemptedRestoreShotRef.current) return;
+    if (!restoreViewingPath && !restoreEditingPath) {
+      attemptedRestoreShotRef.current = true;
+      return;
+    }
+    if (!screenshotsLoaded) return;
+    attemptedRestoreShotRef.current = true;
+    if (restoreEditingPath) {
+      const match = screenshots.find((s) => s.path === restoreEditingPath);
+      if (match) {
+        setEditingShot(match);
+      } else {
+        onEditingChange?.(null);
+      }
+    } else if (restoreViewingPath) {
+      const match = screenshots.find((s) => s.path === restoreViewingPath);
+      if (match) {
+        setViewingShot(match);
+      } else {
+        onViewingChange?.(null);
+      }
+    }
+  }, [
+    screenshotsLoaded,
+    screenshots,
+    restoreViewingPath,
+    restoreEditingPath,
+    onViewingChange,
+    onEditingChange,
+  ]);
+
+  useEffect(() => {
+    if (!attemptedRestoreShotRef.current && (restoreViewingPath || restoreEditingPath)) return;
+    onViewingChange?.(viewingShot?.path ?? null);
+  }, [viewingShot, restoreViewingPath, restoreEditingPath, onViewingChange]);
+
+  useEffect(() => {
+    if (!attemptedRestoreShotRef.current && (restoreViewingPath || restoreEditingPath)) return;
+    onEditingChange?.(editingShot?.path ?? null);
+  }, [editingShot, restoreViewingPath, restoreEditingPath, onEditingChange]);
   const [folderModal, setFolderModal] = useState<FolderModalState | null>(null);
   const [folderNameInput, setFolderNameInput] = useState("");
   const [folderModalError, setFolderModalError] = useState<string | null>(null);
@@ -167,10 +230,11 @@ export const ScreenshotsView = memo(function ScreenshotsView({
       : null;
 
   useEffect(() => {
+    if (!screenshotsLoaded) return;
     if (activeView !== "all" && activeView !== "favorites" && !folderById.has(activeView)) {
       setActiveView("all");
     }
-  }, [activeView, folderById]);
+  }, [screenshotsLoaded, activeView, folderById]);
 
   const favCount = useMemo(
     () => screenshots.filter((s) => favoriteSet.has(s.path)).length,

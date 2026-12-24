@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,8 +22,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFNominalRange_16_235, MFShutdown, MFStartup, MFVideoChromaSubsampling_MPEG2,
     MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
+    MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonLowLatency,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQuality,
     CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, MFSTARTUP_NOSOCKET, MF_MT_AAC_PAYLOAD_TYPE,
@@ -47,7 +47,30 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::core::w;
 
-/// Frame pacing without burning a CPU core (pure kernel high-res waitable timer, zero busy-spin).
+/// Active recording/replay-buffer worker count so background working-set trims never page out
+/// live Media Foundation / WGC / audio buffers mid-capture.
+static ACTIVE_RECORDERS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_recording_active() -> bool {
+    ACTIVE_RECORDERS.load(Ordering::Acquire) > 0
+}
+
+struct ActiveRecorderGuard;
+impl ActiveRecorderGuard {
+    fn enter() -> Self {
+        ACTIVE_RECORDERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for ActiveRecorderGuard {
+    fn drop(&mut self) {
+        ACTIVE_RECORDERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Frame pacing without burning a CPU core (a busy spin steals CPU from the game).
+/// Uses a high-resolution waitable timer (~0.5ms precision) with a tiny final spin
+/// to eliminate kernel timer overshoot jitter against DWM vsync.
 struct FramePacer {
     timer: Option<HANDLE>,
 }
@@ -57,24 +80,42 @@ impl FramePacer {
         let timer = unsafe { CreateWaitableTimerExW(None, None, 0x2, 0x1F0003) }.ok();
         Self { timer }
     }
-    fn wait_until(&self, deadline: Instant, _stop: &AtomicBool) {
+    fn wait_until(&self, deadline: Instant, stop: &AtomicBool) {
         let now = Instant::now();
         if deadline <= now {
             return;
         }
-        let sleep = deadline - now;
-        match self.timer {
-            Some(t) => unsafe {
-                let due = -((sleep.as_nanos() / 100).max(1) as i64);
-                if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
-                    WaitForSingleObject(t, 100);
-                } else {
-                    thread::sleep(sleep);
-                }
-            },
-            None => thread::sleep(sleep),
+        let rem = deadline - now;
+        let slack = Duration::from_micros(300);
+        if rem > slack {
+            let sleep = rem - slack;
+            match self.timer {
+                Some(t) => unsafe {
+                    let due = -((sleep.as_nanos() / 100).max(1) as i64);
+                    if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                        WaitForSingleObject(t, 100);
+                    } else {
+                        thread::sleep(sleep);
+                    }
+                },
+                None => thread::sleep(sleep),
+            }
+        }
+        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
         }
     }
+}
+
+/// Computes the segment-local frame at which to start background prewarming of the next
+/// `IMFSinkWriter` so rotation never stalls the pacing thread synchronously, while still waiting
+/// briefly after the previous rotation so the old segment finishes `Finalize()` first.
+fn segment_prewarm_frame(target_frames: i64, fps: u32) -> i64 {
+    if target_frames <= 1 {
+        return 0;
+    }
+    let lead = (fps as i64).min((target_frames * 7) / 10).max(1);
+    target_frames.saturating_sub(lead)
 }
 impl Drop for FramePacer {
     fn drop(&mut self) {
@@ -485,6 +526,11 @@ fn create_mf_writer_inner(
             if matches!(codec, VideoCodec::H264Hw | VideoCodec::H264Sw) {
                 let _ = codec_api.SetValue(&CODECAPI_AVEncH264CABACEnable, &variant_bool(true));
             }
+            if codec.is_hardware() {
+                // Disable multi-frame lookahead buffering on NVENC/AMF/QSV so WriteSample latency
+                // stays flat and 1-second segment Finalize() completes rapidly without VRAM spikes.
+                let _ = codec_api.SetValue(&CODECAPI_AVEncCommonLowLatency, &variant_bool(true));
+            }
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &variant_u32(0));
             let _ = codec_api.SetValue(&CODECAPI_AVEncMPVGOPSize, &variant_u32(fps.clamp(15, 240)));
         }
@@ -713,8 +759,9 @@ pub struct CompletedSegment {
 enum RingChunk {
     /// Run-length encoded silence (frame count). Uses 16 bytes for ANY duration of silence!
     Silence(u64),
-    /// Non-silent 16-bit interleaved PCM samples (length is always a multiple of `channels`).
-    Pcm(Vec<i16>),
+    /// Non-silent 16-bit interleaved PCM samples with an O(1) front read `offset` (in samples,
+    /// always a multiple of `channels`) so trimming old frames never memmoves the Vec.
+    Pcm { samples: Vec<i16>, offset: usize },
 }
 
 impl RingChunk {
@@ -722,8 +769,96 @@ impl RingChunk {
     fn frames(&self, channels: usize) -> u64 {
         match self {
             RingChunk::Silence(n) => *n,
-            RingChunk::Pcm(v) => (v.len() / channels) as u64,
+            RingChunk::Pcm { samples, offset } => {
+                (samples.len().saturating_sub(*offset) / channels) as u64
+            }
         }
+    }
+}
+
+/// Lock-free snapshot of a single track's audio window `[start_secs, end_secs]`.
+/// Extracted in <0.5ms under `audio_rings.lock()` so all WAV disk I/O runs completely
+/// lock-free without ever stalling the live video/audio recording thread.
+enum WavSpan {
+    Silence(u64),
+    Pcm(Vec<i16>),
+}
+
+struct WavTrackSnapshot {
+    track_index: usize,
+    sample_rate: u32,
+    channels: u16,
+    total_frames: u64,
+    spans: Vec<WavSpan>,
+}
+
+impl WavTrackSnapshot {
+    fn write_wav(&self, path: &Path) -> Result<(), String> {
+        let ch = self.channels.max(1) as usize;
+        let data_bytes = (self.total_frames as usize * ch * 2) as u32;
+        let byte_rate = self.sample_rate * (ch as u32) * 2;
+        let block_align = (ch as u16) * 2;
+
+        let file = File::create(path).map_err(|e| format!("Failed to create audio wav: {e}"))?;
+        let mut w = BufWriter::with_capacity(64 * 1024, file);
+        w.write_all(b"RIFF").map_err(|e| e.to_string())?;
+        w.write_all(&(36u32.saturating_add(data_bytes)).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(b"WAVE").map_err(|e| e.to_string())?;
+        w.write_all(b"fmt ").map_err(|e| e.to_string())?;
+        w.write_all(&16u32.to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?; // PCM 16-bit
+        w.write_all(&(ch as u16).to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&self.sample_rate.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&byte_rate.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&block_align.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+        w.write_all(&16u16.to_le_bytes()).map_err(|e| e.to_string())?;
+        w.write_all(b"data").map_err(|e| e.to_string())?;
+        w.write_all(&data_bytes.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+
+        let zero_buf = [0u8; 8192];
+        let write_zero_bytes = |out: &mut BufWriter<File>, mut rem: usize| -> Result<(), String> {
+            while rem > 0 {
+                let n = rem.min(zero_buf.len());
+                out.write_all(&zero_buf[..n]).map_err(|e| e.to_string())?;
+                rem -= n;
+            }
+            Ok(())
+        };
+
+        let mut le_buf: Vec<u8> = Vec::with_capacity(8192);
+        let mut written_frames = 0u64;
+        for span in &self.spans {
+            match span {
+                WavSpan::Silence(frames) => {
+                    write_zero_bytes(&mut w, (*frames as usize) * ch * 2)?;
+                    written_frames += *frames;
+                }
+                WavSpan::Pcm(samples) => {
+                    for sub in samples.chunks(4096) {
+                        le_buf.clear();
+                        for &s in sub {
+                            le_buf.extend_from_slice(&s.to_le_bytes());
+                        }
+                        w.write_all(&le_buf).map_err(|e| e.to_string())?;
+                    }
+                    written_frames += (samples.len() / ch) as u64;
+                }
+            }
+        }
+
+        if written_frames < self.total_frames {
+            let tail = self.total_frames - written_frames;
+            write_zero_bytes(&mut w, (tail as usize) * ch * 2)?;
+        }
+
+        w.flush().map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -734,7 +869,7 @@ pub struct AudioRingTrack {
     total_written_frames: u64,
     max_keep_frames: u64,
     /// Sparse chunked PCM ring: silent spans take O(1) memory (~16 bytes) and active audio
-    /// is stored in bounded ~1s chunks so VecDeque never triggers 2x multi-MB reallocations.
+    /// is stored in bounded ~1s chunks with O(1) front trimming.
     chunks: VecDeque<RingChunk>,
     queued_frames: u64,
     last_real_packet_at: Instant,
@@ -777,14 +912,15 @@ impl AudioRingTrack {
                         break;
                     }
                 }
-                RingChunk::Pcm(v) => {
-                    let c_frames = (v.len() / ch) as u64;
+                RingChunk::Pcm { samples, offset } => {
+                    let c_frames = (samples.len().saturating_sub(*offset) / ch) as u64;
                     if c_frames <= excess {
                         self.chunks.pop_front();
                         self.queued_frames -= c_frames;
                         self.ring_start_frame += c_frames;
                     } else {
-                        v.drain(..(excess as usize) * ch);
+                        // O(1) cursor advance — zero memmove on every frame!
+                        *offset += (excess as usize) * ch;
                         self.queued_frames -= excess;
                         self.ring_start_frame += excess;
                         break;
@@ -822,24 +958,26 @@ impl AudioRingTrack {
         let sample_count = (usable_frames as usize) * ch;
         let max_chunk_samples = (self.sample_rate as usize).max(4800) * ch; // ~1s per chunk
         let append_to_tail = match self.chunks.back() {
-            Some(RingChunk::Pcm(v)) => v.len() + sample_count <= max_chunk_samples,
+            Some(RingChunk::Pcm { samples, offset }) => {
+                *offset == 0 && samples.len() + sample_count <= max_chunk_samples
+            }
             _ => false,
         };
         if append_to_tail {
-            if let Some(RingChunk::Pcm(v)) = self.chunks.back_mut() {
-                v.reserve(sample_count);
+            if let Some(RingChunk::Pcm { samples, .. }) = self.chunks.back_mut() {
+                samples.reserve(sample_count);
                 for c in slice.chunks_exact(4) {
                     let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    v.push((f.clamp(-1.0, 1.0) * 32767.0) as i16);
+                    samples.push((f.clamp(-1.0, 1.0) * 32767.0) as i16);
                 }
             }
         } else {
-            let mut v = Vec::with_capacity(sample_count);
+            let mut samples = Vec::with_capacity(sample_count);
             for c in slice.chunks_exact(4) {
                 let f = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                v.push((f.clamp(-1.0, 1.0) * 32767.0) as i16);
+                samples.push((f.clamp(-1.0, 1.0) * 32767.0) as i16);
             }
-            self.chunks.push_back(RingChunk::Pcm(v));
+            self.chunks.push_back(RingChunk::Pcm { samples, offset: 0 });
         }
         self.queued_frames += usable_frames;
         self.total_written_frames += usable_frames;
@@ -882,12 +1020,12 @@ impl AudioRingTrack {
             if cursor >= real_end {
                 break;
             }
-            if let RingChunk::Pcm(v) = chunk {
+            if let RingChunk::Pcm { samples, offset } = chunk {
                 let lo = real_start.max(cursor);
                 let hi = real_end.min(c_end);
-                let s_lo = ((lo - cursor) as usize) * ch;
-                let s_hi = ((hi - cursor) as usize) * ch;
-                if v[s_lo..s_hi].iter().any(|&s| s.unsigned_abs() >= 3) {
+                let s_lo = *offset + ((lo - cursor) as usize) * ch;
+                let s_hi = *offset + ((hi - cursor) as usize) * ch;
+                if samples[s_lo..s_hi].iter().any(|&s| s.unsigned_abs() >= 3) {
                     return true;
                 }
             }
@@ -896,64 +1034,34 @@ impl AudioRingTrack {
         false
     }
 
-    fn write_wav_window(&self, start_secs: f64, end_secs: f64, path: &Path) -> Result<(), String> {
+    /// Snapshots the `[start_secs, end_secs]` audio window into owned memory spans so disk I/O
+    /// can proceed completely outside the `audio_rings` mutex.
+    fn snapshot_wav_window(
+        &self,
+        track_index: usize,
+        start_secs: f64,
+        end_secs: f64,
+    ) -> WavTrackSnapshot {
         let ch = self.channels.max(1) as usize;
         let sr = self.sample_rate as f64;
         let start_frame = ((start_secs.max(0.0)) * sr).round() as u64;
         let end_frame = ((end_secs.max(start_secs)) * sr).round() as u64;
         let total_frames = end_frame.saturating_sub(start_frame).max(1);
 
-        let data_bytes = (total_frames as usize * ch * 2) as u32;
-        let byte_rate = self.sample_rate * (ch as u32) * 2;
-        let block_align = (ch as u16) * 2;
-
-        let file = File::create(path).map_err(|e| format!("Failed to create audio wav: {e}"))?;
-        let mut w = BufWriter::with_capacity(64 * 1024, file);
-        w.write_all(b"RIFF").map_err(|e| e.to_string())?;
-        w.write_all(&(36u32.saturating_add(data_bytes)).to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        w.write_all(b"WAVE").map_err(|e| e.to_string())?;
-        w.write_all(b"fmt ").map_err(|e| e.to_string())?;
-        w.write_all(&16u32.to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?; // PCM 16-bit
-        w.write_all(&(ch as u16).to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        w.write_all(&self.sample_rate.to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        w.write_all(&byte_rate.to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        w.write_all(&block_align.to_le_bytes())
-            .map_err(|e| e.to_string())?;
-        w.write_all(&16u16.to_le_bytes()).map_err(|e| e.to_string())?;
-        w.write_all(b"data").map_err(|e| e.to_string())?;
-        w.write_all(&data_bytes.to_le_bytes())
-            .map_err(|e| e.to_string())?;
-
-        // Stream directly to disk using tiny fixed buffers (zero multi-MB temporary Vec!).
-        let zero_buf = [0u8; 8192];
-        let write_zero_bytes = |out: &mut BufWriter<File>, mut rem: usize| -> Result<(), String> {
-            while rem > 0 {
-                let n = rem.min(zero_buf.len());
-                out.write_all(&zero_buf[..n]).map_err(|e| e.to_string())?;
-                rem -= n;
-            }
-            Ok(())
-        };
-
+        let mut spans = Vec::new();
         let mut written_frames = 0u64;
         let lead = self
             .ring_start_frame
             .saturating_sub(start_frame)
             .min(total_frames);
         if lead > 0 {
-            write_zero_bytes(&mut w, (lead as usize) * ch * 2)?;
+            spans.push(WavSpan::Silence(lead));
             written_frames += lead;
         }
 
         let real_start = start_frame.max(self.ring_start_frame);
         let real_end = end_frame.min(self.total_written_frames);
         if real_end > real_start {
-            let mut le_buf: Vec<u8> = Vec::with_capacity(8192);
             let mut cursor = self.ring_start_frame;
             for chunk in &self.chunks {
                 let c_frames = chunk.frames(ch);
@@ -971,18 +1079,16 @@ impl AudioRingTrack {
                 if span_frames > 0 {
                     match chunk {
                         RingChunk::Silence(_) => {
-                            write_zero_bytes(&mut w, (span_frames as usize) * ch * 2)?;
-                        }
-                        RingChunk::Pcm(v) => {
-                            let s_lo = ((lo - cursor) as usize) * ch;
-                            let s_hi = ((hi - cursor) as usize) * ch;
-                            for sub in v[s_lo..s_hi].chunks(4096) {
-                                le_buf.clear();
-                                for &s in sub {
-                                    le_buf.extend_from_slice(&s.to_le_bytes());
-                                }
-                                w.write_all(&le_buf).map_err(|e| e.to_string())?;
+                            if let Some(WavSpan::Silence(prev)) = spans.last_mut() {
+                                *prev += span_frames;
+                            } else {
+                                spans.push(WavSpan::Silence(span_frames));
                             }
+                        }
+                        RingChunk::Pcm { samples, offset } => {
+                            let s_lo = *offset + ((lo - cursor) as usize) * ch;
+                            let s_hi = *offset + ((hi - cursor) as usize) * ch;
+                            spans.push(WavSpan::Pcm(samples[s_lo..s_hi].to_vec()));
                         }
                     }
                     written_frames += span_frames;
@@ -993,11 +1099,25 @@ impl AudioRingTrack {
 
         if written_frames < total_frames {
             let tail = total_frames - written_frames;
-            write_zero_bytes(&mut w, (tail as usize) * ch * 2)?;
+            if let Some(WavSpan::Silence(prev)) = spans.last_mut() {
+                *prev += tail;
+            } else {
+                spans.push(WavSpan::Silence(tail));
+            }
         }
 
-        w.flush().map_err(|e| e.to_string())?;
-        Ok(())
+        WavTrackSnapshot {
+            track_index,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            total_frames,
+            spans,
+        }
+    }
+
+    #[cfg(test)]
+    fn write_wav_window(&self, start_secs: f64, end_secs: f64, path: &Path) -> Result<(), String> {
+        self.snapshot_wav_window(0, start_secs, end_secs).write_wav(path)
     }
 }
 
@@ -1025,6 +1145,8 @@ pub struct NativeRecorderHandle {
 }
 
 /// Write WAV files strictly for tracks that had actual non-silent audio during `[start_secs, end_secs]`.
+/// Snapshots memory under the lock in <1ms and performs all disk I/O completely lock-free so saving
+/// a clip never stalls the live video/audio recording thread.
 /// Returns `(original_track_index, wav_path)` pairs so silent/closed-app tracks are omitted completely.
 pub fn write_audio_wav_tracks(
     audio_rings: &Arc<Mutex<Vec<AudioRingTrack>>>,
@@ -1033,17 +1155,25 @@ pub fn write_audio_wav_tracks(
     out_dir: &Path,
     prefix: &str,
 ) -> Result<Vec<(usize, PathBuf)>, String> {
-    let rings = audio_rings
-        .lock()
-        .map_err(|_| "Audio ring lock poisoned".to_string())?;
-    let mut paths = Vec::with_capacity(rings.len());
-    for (i, ring) in rings.iter().enumerate() {
-        if !ring.has_audio_in_window(start_secs, end_secs) {
-            continue;
+    let snapshots: Vec<WavTrackSnapshot> = {
+        let rings = audio_rings
+            .lock()
+            .map_err(|_| "Audio ring lock poisoned".to_string())?;
+        let mut out = Vec::with_capacity(rings.len());
+        for (i, ring) in rings.iter().enumerate() {
+            if !ring.has_audio_in_window(start_secs, end_secs) {
+                continue;
+            }
+            out.push(ring.snapshot_wav_window(i, start_secs, end_secs));
         }
-        let wav_path = out_dir.join(format!("{prefix}_track_{i}.wav"));
-        ring.write_wav_window(start_secs, end_secs, &wav_path)?;
-        paths.push((i, wav_path));
+        out
+    };
+
+    let mut paths = Vec::with_capacity(snapshots.len());
+    for snap in snapshots {
+        let wav_path = out_dir.join(format!("{prefix}_track_{}.wav", snap.track_index));
+        snap.write_wav(&wav_path)?;
+        paths.push((snap.track_index, wav_path));
     }
     Ok(paths)
 }
@@ -1061,7 +1191,7 @@ impl NativeRecorderHandle {
         gpu_index: Option<u32>,
     ) -> Result<Self, String> {
         let clamped_fps = fps.clamp(15, 240);
-        let mut wgc = WgcFrameSource::start(codec.is_hardware(), monitor_index, gpu_index, clamped_fps)?;
+        let mut wgc = WgcFrameSource::start(codec.is_hardware(), monitor_index, gpu_index)?;
         let src_w = wgc.width & !1;
         let src_h = wgc.height & !1;
 
@@ -1090,7 +1220,7 @@ impl NativeRecorderHandle {
         if gpu_cfg.is_none() && gpu_ctx.is_some() {
             wgc.stop();
             drop(wgc);
-            wgc = WgcFrameSource::start(false, monitor_index, gpu_index, clamped_fps)?;
+            wgc = WgcFrameSource::start(false, monitor_index, gpu_index)?;
             gpu_ctx = None;
         }
         let cpu_custom_framing = gpu_cfg.is_none() && !frame_layout.is_identity_crop_and_fit(src_w, src_h);
@@ -1137,6 +1267,7 @@ impl NativeRecorderHandle {
         let err_worker = Arc::clone(&last_error);
 
         let worker = thread::spawn(move || {
+            let _active_guard = ActiveRecorderGuard::enter();
             let _timer_guard = TimerResolutionGuard::new(1);
             let pacer = FramePacer::new();
             // Keep the pacing thread scheduled reliably even when a game saturates the CPU/GPU.
@@ -1203,39 +1334,121 @@ impl NativeRecorderHandle {
                 }
             });
 
-            let mut prewarm_rx: Option<mpsc::Receiver<Result<WriterSession, String>>> = None;
-            let spawn_prewarm = |next_seq: u64| -> mpsc::Receiver<Result<WriterSession, String>> {
-                let path = make_seg_path(next_seq);
-                let specs = audio_specs.clone();
+            // Persistent COM/MF-initialized background workers for SegmentRing mode:
+            // eliminates per-second OS thread spawn + COM init/uninit churn and serializes
+            // Finalize() in FIFO order so slow disks/GPUs can never pile up competing encoders.
+            struct PrewarmJob {
+                path: PathBuf,
+                reply: mpsc::SyncSender<Result<WriterSession, String>>,
+            }
+            struct FinalizeJob {
+                session: WriterSession,
+                done_seq: u64,
+                done_path: PathBuf,
+                seg_start_secs: f64,
+                seg_end_secs: f64,
+                max_keep: usize,
+            }
+
+            let prewarm_worker_tx: Option<mpsc::SyncSender<PrewarmJob>> = if is_ring {
+                let (req_tx, req_rx) = mpsc::sync_channel::<PrewarmJob>(2);
+                let specs_pw = audio_specs.clone();
                 let gpu_cfg_pw = gpu_cfg.clone();
-                let (tx, rx) = mpsc::sync_channel(1);
                 thread::spawn(move || {
                     unsafe {
                         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+                            CoUninitialize();
+                            return;
+                        }
                     }
-                    let res = create_mf_writer(
-                        gpu_cfg_pw.as_ref(),
-                        &path,
-                        in_w,
-                        in_h,
-                        out_w,
-                        out_h,
-                        clamped_fps,
-                        codec,
-                        quality,
-                        &specs,
-                    )
+                    while let Ok(job) = req_rx.recv() {
+                        let res = create_mf_writer(
+                            gpu_cfg_pw.as_ref(),
+                            &job.path,
+                            in_w,
+                            in_h,
+                            out_w,
+                            out_h,
+                            clamped_fps,
+                            codec,
+                            quality,
+                            &specs_pw,
+                        )
                         .map_err(|e| format!("Prewarm writer failed: {e}"));
-                    let _ = tx.send(res);
+                        let _ = job.reply.send(res);
+                    }
                     unsafe {
+                        let _ = MFShutdown();
                         CoUninitialize();
                     }
                 });
-                rx
+                Some(req_tx)
+            } else {
+                None
             };
 
-            // Delay next-segment writer prewarm until ~1.5s before rotation so we don't keep TWO
-            // full hardware encoder MFTs (~100-150MB each) resident in RAM for the whole segment.
+            let finalize_worker_tx: Option<mpsc::SyncSender<FinalizeJob>> = if is_ring {
+                let (fin_tx, fin_rx) = mpsc::sync_channel::<FinalizeJob>(8);
+                let completed_ref = Arc::clone(&completed_worker);
+                thread::spawn(move || {
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+                            CoUninitialize();
+                            return;
+                        }
+                    }
+                    while let Ok(job) = fin_rx.recv() {
+                        let fin_ok = unsafe { job.session.writer.Finalize().is_ok() };
+                        drop(job.session);
+                        if fin_ok {
+                            if let Ok(mut q) = completed_ref.lock() {
+                                let pos = q
+                                    .iter()
+                                    .position(|s| s.seq > job.done_seq)
+                                    .unwrap_or(q.len());
+                                q.insert(
+                                    pos,
+                                    CompletedSegment {
+                                        seq: job.done_seq,
+                                        path: job.done_path,
+                                        start_secs: job.seg_start_secs,
+                                        end_secs: job.seg_end_secs,
+                                    },
+                                );
+                                while q.len() > job.max_keep {
+                                    if let Some(evicted) = q.pop_front() {
+                                        let _ = std::fs::remove_file(&evicted.path);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    unsafe {
+                        let _ = MFShutdown();
+                        CoUninitialize();
+                    }
+                });
+                Some(fin_tx)
+            } else {
+                None
+            };
+
+            let mut prewarm_rx: Option<mpsc::Receiver<Result<WriterSession, String>>> = None;
+            let request_prewarm = |next_seq: u64| -> Option<mpsc::Receiver<Result<WriterSession, String>>> {
+                let tx = prewarm_worker_tx.as_ref()?;
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                let job = PrewarmJob {
+                    path: make_seg_path(next_seq),
+                    reply: reply_tx,
+                };
+                if tx.try_send(job).is_ok() {
+                    Some(reply_rx)
+                } else {
+                    None
+                }
+            };
 
             let expected_bytes = (wgc.width as usize) * (wgc.height as usize) * 4;
             let using_gpu_path = gpu_ctx.is_some();
@@ -1506,7 +1719,7 @@ impl NativeRecorderHandle {
                         let frame_bytes = ch * 4;
                         let expected_frames_now = (global_video_secs * sr_f).round() as u64;
 
-                        let mut pending_chunks: Vec<Vec<u8>> = Vec::new();
+                        pending_chunks.clear();
                         let mut pending_frames: u64 = 0;
                         while let Ok(chunk) = a_stream.rx.try_recv() {
                             let usable = (chunk.len() / frame_bytes) as u64;
@@ -1558,7 +1771,7 @@ impl NativeRecorderHandle {
                                 0
                             };
 
-                            for chunk in pending_chunks {
+                            for chunk in pending_chunks.drain(..) {
                                 let usable = (chunk.len() / frame_bytes) as u64;
                                 if to_skip_frames >= usable {
                                     to_skip_frames -= usable;
@@ -1618,7 +1831,7 @@ impl NativeRecorderHandle {
                     }
                 }
 
-                // 3. Prewarm next segment ~1.5s before rotation, then rotate cleanly at end of tick
+                // 3. Prewarm next segment cleanly in the background before rotation, then rotate at end of tick
                 if let OutputTarget::SegmentRing {
                     segment_seconds,
                     wrap_count,
@@ -1627,13 +1840,9 @@ impl NativeRecorderHandle {
                 {
                     let forced = seg_local_frame >= 1 && rotate_worker.swap(false, Ordering::AcqRel);
                     let target_frames = (*segment_seconds as i64) * (clamped_fps as i64);
-                    let prewarm_lead = ((clamped_fps as i64) * 3) / 2; // 1.5 seconds before rotation
-                    if prewarm_rx.is_none()
-                        && !forced
-                        && target_frames > prewarm_lead
-                        && seg_local_frame >= target_frames - prewarm_lead
-                    {
-                        prewarm_rx = Some(spawn_prewarm(cur_seg_seq + 1));
+                    let prewarm_at = segment_prewarm_frame(target_frames, clamped_fps);
+                    if prewarm_rx.is_none() && !forced && seg_local_frame >= prewarm_at {
+                        prewarm_rx = request_prewarm(cur_seg_seq + 1);
                     }
                     if forced || seg_local_frame >= target_frames {
                         let done_seq = cur_seg_seq;
@@ -1644,62 +1853,60 @@ impl NativeRecorderHandle {
                         let seg_end_secs = seg_start_secs + seg_dur_secs;
                         cumulative_video_secs = seg_end_secs;
 
-                        let completed_ref = Arc::clone(&completed_worker);
                         let max_keep = (*wrap_count).max(8);
 
                         if let Some(old_session) = session.take() {
-                            thread::spawn(move || {
-                                let old = old_session;
-                                unsafe {
-                                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                                }
-                                let fin_ok = unsafe { old.writer.Finalize().is_ok() };
-                                drop(old);
-                                unsafe {
-                                    CoUninitialize();
-                                }
-                                if fin_ok {
-                                    if let Ok(mut q) = completed_ref.lock() {
-                                        let pos = q
-                                            .iter()
-                                            .position(|s| s.seq > done_seq)
-                                            .unwrap_or(q.len());
-                                        q.insert(
-                                            pos,
-                                            CompletedSegment {
-                                                seq: done_seq,
-                                                path: done_path,
-                                                start_secs: seg_start_secs,
-                                                end_secs: seg_end_secs,
-                                            },
-                                        );
-                                        while q.len() > max_keep {
-                                            if let Some(evicted) = q.pop_front() {
-                                                let _ = std::fs::remove_file(&evicted.path);
-                                            }
-                                        }
-                                    }
-                                }
-                            });
+                            let job = FinalizeJob {
+                                session: old_session,
+                                done_seq,
+                                done_path,
+                                seg_start_secs,
+                                seg_end_secs,
+                                max_keep,
+                            };
+                            if let Some(fin_tx) = finalize_worker_tx.as_ref() {
+                                let _ = fin_tx.send(job);
+                            }
                         }
 
                         cur_seg_seq += 1;
-                        let next_sess_res = if let Some(rx) = prewarm_rx.take() {
-                            rx.recv().unwrap_or_else(|_| Err("Prewarm channel dropped".into()))
-                        } else {
-                            create_mf_writer(
-                                gpu_cfg.as_ref(),
-                                &make_seg_path(cur_seg_seq),
-                                in_w,
-                                in_h,
-                                out_w,
-                                out_h,
-                                clamped_fps,
-                                codec,
-                                quality,
-                                &audio_specs,
-                            )
-                            .map_err(|e| format!("Segment writer failed: {e}"))
+                        let next_path = make_seg_path(cur_seg_seq);
+                        let prewarmed = prewarm_rx.take().and_then(|rx| rx.recv().ok());
+                        let next_sess_res = match prewarmed {
+                            Some(Ok(s)) => Ok(s),
+                            _ => {
+                                // Either forced early rotation or transient prewarm error: create
+                                // directly with one retry so a momentary driver/disk hiccup never
+                                // kills background clipping.
+                                create_mf_writer(
+                                    gpu_cfg.as_ref(),
+                                    &next_path,
+                                    in_w,
+                                    in_h,
+                                    out_w,
+                                    out_h,
+                                    clamped_fps,
+                                    codec,
+                                    quality,
+                                    &audio_specs,
+                                )
+                                .or_else(|_| {
+                                    thread::sleep(Duration::from_millis(20));
+                                    create_mf_writer(
+                                        gpu_cfg.as_ref(),
+                                        &next_path,
+                                        in_w,
+                                        in_h,
+                                        out_w,
+                                        out_h,
+                                        clamped_fps,
+                                        codec,
+                                        quality,
+                                        &audio_specs,
+                                    )
+                                })
+                                .map_err(|e| format!("Segment writer failed: {e}"))
+                            }
                         };
 
                         match next_sess_res {
@@ -1744,8 +1951,10 @@ impl NativeRecorderHandle {
             for a in &audio_streams {
                 a.signal_stop();
             }
-            // Drop prewarm channel without blocking shutdown on a pending writer creation.
+            // Drop persistent worker channels cleanly without blocking shutdown on pending writes.
             drop(prewarm_rx.take());
+            drop(prewarm_worker_tx);
+            drop(finalize_worker_tx);
             if let Some(sess) = session.take() {
                 if !is_ring {
                     unsafe {
@@ -1798,8 +2007,25 @@ impl Drop for NativeRecorderHandle {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioRingTrack, RingChunk};
+    use super::{segment_prewarm_frame, AudioRingTrack, RingChunk};
     use std::time::Instant;
+
+    #[test]
+    fn segment_prewarm_always_fires_before_rotation_including_1s_segments() {
+        for fps in [30u32, 60, 120, 144] {
+            for seg_secs in [1i64, 2, 3] {
+                let target = seg_secs * (fps as i64);
+                let at = segment_prewarm_frame(target, fps);
+                // Must trigger strictly before rotation with >= 650ms of background headroom.
+                assert!(at > 0 && at < target, "fps={fps} seg={seg_secs} at={at} target={target}");
+                let headroom_ms = ((target - at) as f64 / (fps as f64)) * 1000.0;
+                assert!(
+                    headroom_ms >= 650.0,
+                    "fps={fps} seg={seg_secs} headroom_ms={headroom_ms}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn sparse_audio_ring_coalesces_silence_and_writes_exact_wav() {
@@ -1855,5 +2081,37 @@ mod tests {
         assert!((r + 16383).abs() <= 1);
         // Frame 1000 is silent again
         assert_eq!(i16::from_le_bytes([pcm[1000 * 4], pcm[1000 * 4 + 1]]), 0);
+    }
+
+    #[test]
+    fn sparse_audio_ring_o1_cursor_trim_preserves_exact_samples() {
+        let mut ring = AudioRingTrack::new(1000, 2, 2, Instant::now()); // keeps 2000 frames
+        // Push 3000 frames of monotonically ramping samples so trimming advances `offset` mid-chunk.
+        let mut ramp = Vec::with_capacity(3000 * 2 * 4);
+        for i in 0..3000u32 {
+            let v = (i as f32) / 3000.0;
+            ramp.extend_from_slice(&v.to_le_bytes());
+            ramp.extend_from_slice(&(-v).to_le_bytes());
+        }
+        ring.push_f32_bytes(&ramp);
+        assert_eq!(ring.ring_start_frame, 1000);
+        assert_eq!(ring.queued_frames, 2000);
+        assert_eq!(ring.total_written_frames, 3000);
+        // Verify front chunk trimmed via O(1) offset rather than realloc/memmove
+        assert!(matches!(ring.chunks.front(), Some(RingChunk::Pcm { offset, .. }) if *offset == 2000));
+
+        // Window [1.0, 2.0) must read frames 1000..2000 accurately.
+        let tmp = std::env::temp_dir().join("moment_test_o1_cursor_ring.wav");
+        ring.write_wav_window(1.0, 2.0, &tmp).expect("write wav");
+        let wav = std::fs::read(&tmp).expect("read wav");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(wav.len(), 44 + 1000 * 4);
+        let pcm = &wav[44..];
+        let expected_first = ((1000.0f32 / 3000.0) * 32767.0) as i16;
+        let expected_last = ((1999.0f32 / 3000.0) * 32767.0) as i16;
+        let first_l = i16::from_le_bytes([pcm[0], pcm[1]]);
+        let last_l = i16::from_le_bytes([pcm[999 * 4], pcm[999 * 4 + 1]]);
+        assert!((first_l - expected_first).abs() <= 1, "first_l={first_l} expected={expected_first}");
+        assert!((last_l - expected_last).abs() <= 1, "last_l={last_l} expected={expected_last}");
     }
 }

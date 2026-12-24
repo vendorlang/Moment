@@ -126,7 +126,7 @@ fn convert_band(
 pub struct GpuNv12Converter {
     video_ctx: ID3D11VideoContext1,
     processor: ID3D11VideoProcessor,
-    input_view: ID3D11VideoProcessorInputView,
+    input_views: [ID3D11VideoProcessorInputView; 2],
     video_device: ID3D11VideoDevice,
     enumerator: ID3D11VideoProcessorEnumerator,
     pool: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
@@ -483,7 +483,7 @@ impl GpuNv12Converter {
     fn build_pipeline(
         video_device: &ID3D11VideoDevice,
         video_ctx: &ID3D11VideoContext1,
-        shared: &ID3D11Texture2D,
+        shared: &[ID3D11Texture2D; 2],
         in_w: u32,
         in_h: u32,
         layout: &FrameLayout,
@@ -491,7 +491,7 @@ impl GpuNv12Converter {
     ) -> windows::core::Result<(
         ID3D11VideoProcessorEnumerator,
         ID3D11VideoProcessor,
-        ID3D11VideoProcessorInputView,
+        [ID3D11VideoProcessorInputView; 2],
     )> {
         let out_w = layout.out_w;
         let out_h = layout.out_h;
@@ -516,14 +516,17 @@ impl GpuNv12Converter {
                     Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 },
                 },
             };
-            let mut input_view = None;
-            video_device.CreateVideoProcessorInputView(
-                shared,
-                &enumerator,
-                &in_desc,
-                Some(&mut input_view),
-            )?;
-            let input_view = input_view.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+            let make_in_view = |tex: &ID3D11Texture2D| -> windows::core::Result<ID3D11VideoProcessorInputView> {
+                let mut view = None;
+                video_device.CreateVideoProcessorInputView(
+                    tex,
+                    &enumerator,
+                    &in_desc,
+                    Some(&mut view),
+                )?;
+                view.ok_or_else(|| windows::core::Error::from(E_FAIL))
+            };
+            let input_views = [make_in_view(&shared[0])?, make_in_view(&shared[1])?];
 
             // Explicit colour spaces: full-range RGB in, BT.709 studio-range YCbCr out.
             video_ctx.VideoProcessorSetStreamColorSpace1(
@@ -592,7 +595,7 @@ impl GpuNv12Converter {
             video_ctx.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_ctx.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target_rect));
 
-            Ok((enumerator, processor, input_view))
+            Ok((enumerator, processor, input_views))
         }
     }
 
@@ -604,16 +607,16 @@ impl GpuNv12Converter {
     ) -> windows::core::Result<Self> {
         let out_w = layout.out_w;
         let out_h = layout.out_h;
-        let (shared, _keyed, in_w, in_h, in_gen) = gpu.snapshot_shared();
+        let (shared, _keyed, _latest_idx, in_w, in_h, in_gen) = gpu.snapshot_shared();
         let video_device: ID3D11VideoDevice = gpu.device.cast()?;
         let video_ctx: ID3D11VideoContext1 = gpu.context.cast()?;
-        let (enumerator, processor, input_view) =
+        let (enumerator, processor, input_views) =
             Self::build_pipeline(&video_device, &video_ctx, &shared, in_w, in_h, layout, fps)?;
 
         Ok(Self {
             video_ctx,
             processor,
-            input_view,
+            input_views,
             video_device,
             enumerator,
             pool: Vec::new(),
@@ -636,7 +639,7 @@ impl GpuNv12Converter {
 
     fn sync_input_if_resized(
         &mut self,
-        shared: &ID3D11Texture2D,
+        shared: &[ID3D11Texture2D; 2],
         in_w: u32,
         in_h: u32,
         in_gen: u64,
@@ -646,7 +649,7 @@ impl GpuNv12Converter {
         }
         let layout =
             FrameLayout::for_fixed_output(in_w, in_h, self.out_w, self.out_h, &self.framing);
-        let (enumerator, processor, input_view) = Self::build_pipeline(
+        let (enumerator, processor, input_views) = Self::build_pipeline(
             &self.video_device,
             &self.video_ctx,
             shared,
@@ -657,7 +660,7 @@ impl GpuNv12Converter {
         )?;
         self.enumerator = enumerator;
         self.processor = processor;
-        self.input_view = input_view;
+        self.input_views = input_views;
         // Output views must belong to the active enumerator; clear pool so fresh NV12 targets
         // are allocated lazily on demand while keeping `self.last` intact until new blit succeeds.
         self.pool.clear();
@@ -714,7 +717,7 @@ impl GpuNv12Converter {
         gpu: &GpuContext,
         new_frame: bool,
     ) -> windows::core::Result<ID3D11Texture2D> {
-        let (shared, keyed, cur_w, cur_h, cur_gen) = gpu.snapshot_shared();
+        let (shared, keyed, latest_idx, cur_w, cur_h, cur_gen) = gpu.snapshot_shared();
         let resized = self.sync_input_if_resized(&shared, cur_w, cur_h, cur_gen)?;
         if !new_frame && !resized {
             if let Some(prev) = self.last.as_ref() {
@@ -723,16 +726,17 @@ impl GpuNv12Converter {
         }
         // Release our hold on the previous frame so its pool slot can be recycled.
         self.last = None;
-        let tex = self.convert_with_keyed(gpu, &keyed)?;
+        let tex = self.convert_with_keyed(gpu, &keyed[latest_idx], latest_idx)?;
         self.last = Some(tex.clone());
         Ok(tex)
     }
 
-    /// Converts the current shared capture texture into a fresh (unused) NV12 texture.
+    /// Converts the active shared capture slot into a fresh (unused) NV12 texture.
     fn convert_with_keyed(
         &mut self,
         gpu: &GpuContext,
         keyed: &windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+        slot_idx: usize,
     ) -> windows::core::Result<ID3D11Texture2D> {
         let idx = match self.pool.iter().position(|(t, _)| com_is_unshared(t)) {
             Some(i) => i,
@@ -743,30 +747,35 @@ impl GpuNv12Converter {
                     self.pool.len() - 1
                 } else {
                     // Pool exhausted (encoder holding many frames): use a one-off target.
-                    return self.blt(keyed, &target.1).map(|_| target.0);
+                    return self.blt(gpu, keyed, slot_idx, &target.1).map(|_| target.0);
                 }
             }
         };
         let (tex, view) = (self.pool[idx].0.clone(), self.pool[idx].1.clone());
-        self.blt(keyed, &view)?;
+        self.blt(gpu, keyed, slot_idx, &view)?;
         Ok(tex)
     }
 
     fn blt(
         &self,
+        gpu: &GpuContext,
         keyed: &windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex,
+        slot_idx: usize,
         view: &ID3D11VideoProcessorOutputView,
     ) -> windows::core::Result<()> {
         unsafe {
             let stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
-                pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
+                pInputSurface: ManuallyDrop::new(Some(self.input_views[slot_idx & 1].clone())),
                 ..Default::default()
             };
             let mut streams = [stream];
             let res = if keyed.AcquireSync(0, 100).is_ok() {
                 let r = self.video_ctx.VideoProcessorBlt(&self.processor, view, 0, &streams);
                 let _ = keyed.ReleaseSync(0);
+                // Submit the keyed-mutex release immediately so the separate WGC D3D11 device
+                // never stalls or times out waiting on AcquireSync(0, 20).
+                gpu.context.Flush();
                 r
             } else {
                 Ok(())

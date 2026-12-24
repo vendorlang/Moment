@@ -119,6 +119,14 @@ interface ClipsViewProps {
   onOpenFolder: () => Promise<void>;
   onClipTrimmed: (newPath: string, replaced: boolean) => void;
   actionError: string | null;
+  clipsLoaded?: boolean;
+  initialActiveView?: string;
+  onActiveViewChange?: (view: string) => void;
+  restorePlayingClipPath?: string | null;
+  restorePlayingClipTime?: number;
+  onPlayingClipChange?: (path: string | null) => void;
+  onPlayingClipTimeChange?: (secs: number) => void;
+  onEditorBusyChange?: (busy: boolean) => void;
 }
 
 type ContextMenuState =
@@ -168,12 +176,56 @@ export const ClipsView = memo(function ClipsView({
   onOpenFolder,
   onClipTrimmed,
   actionError,
+  clipsLoaded = true,
+  initialActiveView = "all",
+  onActiveViewChange,
+  restorePlayingClipPath = null,
+  restorePlayingClipTime = 0,
+  onPlayingClipChange,
+  onPlayingClipTimeChange,
+  onEditorBusyChange,
 }: ClipsViewProps) {
   const [playingClip, setPlayingClip] = useState<ClipItem | null>(null);
+  const [restoredClipMeta, setRestoredClipMeta] = useState<{
+    path: string;
+    time: number;
+  } | null>(null);
+  const attemptedRestoreClipRef = useRef(false);
   const [busy, setBusy] = useState(false);
 
   // Favorites & custom folders state
-  const [activeView, setActiveView] = useState<"all" | "favorites" | string>("all");
+  const [activeView, setActiveView] = useState<"all" | "favorites" | string>(
+    () => initialActiveView || "all"
+  );
+
+  useEffect(() => {
+    onActiveViewChange?.(activeView);
+  }, [activeView, onActiveViewChange]);
+
+  useEffect(() => {
+    if (attemptedRestoreClipRef.current) return;
+    if (!restorePlayingClipPath) {
+      attemptedRestoreClipRef.current = true;
+      return;
+    }
+    if (!clipsLoaded) return;
+    attemptedRestoreClipRef.current = true;
+    const match = clips.find((c) => c.path === restorePlayingClipPath);
+    if (match) {
+      setRestoredClipMeta({ path: match.path, time: restorePlayingClipTime });
+      setPlayingClip(match);
+    } else {
+      onPlayingClipChange?.(null);
+    }
+  }, [clipsLoaded, clips, restorePlayingClipPath, restorePlayingClipTime, onPlayingClipChange]);
+
+  useEffect(() => {
+    if (!attemptedRestoreClipRef.current && restorePlayingClipPath) return;
+    onPlayingClipChange?.(playingClip?.path ?? null);
+    if (!playingClip) {
+      onPlayingClipTimeChange?.(0);
+    }
+  }, [playingClip, restorePlayingClipPath, onPlayingClipChange, onPlayingClipTimeChange]);
   const [folderModal, setFolderModal] = useState<FolderModalState | null>(null);
   const [folderNameInput, setFolderNameInput] = useState("");
   const [folderModalError, setFolderModalError] = useState<string | null>(null);
@@ -273,6 +325,7 @@ export const ClipsView = memo(function ClipsView({
       : null;
 
   useEffect(() => {
+    if (!clipsLoaded) return;
     if (activeGame) {
       if (!detectedGames.some((g) => g.name === activeGame)) {
         setActiveView("all");
@@ -282,7 +335,7 @@ export const ClipsView = memo(function ClipsView({
     if (activeView !== "all" && activeView !== "favorites" && !folderById.has(activeView)) {
       setActiveView("all");
     }
-  }, [activeView, activeGame, detectedGames, folderById]);
+  }, [clipsLoaded, activeView, activeGame, detectedGames, folderById]);
 
   const favCount = useMemo(
     () => clips.filter((c) => favoriteSet.has(c.path)).length,
@@ -693,11 +746,16 @@ export const ClipsView = memo(function ClipsView({
 
   if (playingClip) {
     const activeBookmarks = getBookmarksForPath(playingClip.path);
+    const isRestored = restoredClipMeta?.path === playingClip.path;
     return (
       <div className="clips-view clips-editor-mode">
         <VideoPlayer
           clip={playingClip}
           bookmarks={activeBookmarks}
+          initialTime={isRestored ? restoredClipMeta.time : undefined}
+          initialPaused={isRestored}
+          onPlaybackTimeChange={onPlayingClipTimeChange}
+          onBusyChange={onEditorBusyChange}
           onUpdateBookmarks={
             onSetClipBookmarks
               ? (next) => {
@@ -713,7 +771,10 @@ export const ClipsView = memo(function ClipsView({
               : undefined
           }
           onExported={onClipExported}
-          onClose={() => setPlayingClip(null)}
+          onClose={() => {
+            setRestoredClipMeta(null);
+            setPlayingClip(null);
+          }}
           onTrimmed={onClipTrimmed}
         />
       </div>

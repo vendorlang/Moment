@@ -44,6 +44,19 @@ import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
 import { useClampedMenuRef, useDismissContextMenu } from "../hooks/useViewportMenu";
 import { SetupScreen } from "./SetupScreen";
 
+export type SettingsCategory =
+  | "capture"
+  | "devices"
+  | "storage"
+  | "screenshots"
+  | "keybinds"
+  | "appearance"
+  | "notifications"
+  | "startup"
+  | "advanced"
+  | "privacy"
+  | "about";
+
 interface SettingsViewProps {
   report: EnvironmentReport | null;
   checking: boolean;
@@ -185,6 +198,8 @@ interface SettingsViewProps {
   onCancelCaptureChanges: () => void;
   onClose?: () => void;
   unsavedShakeKey?: number;
+  initialCategory?: SettingsCategory;
+  onCategoryChange?: (category: SettingsCategory) => void;
 }
 
 const THEME_OPTIONS = [
@@ -356,6 +371,8 @@ export const SettingsView = memo(function SettingsView({
   onCancelCaptureChanges,
   onClose,
   unsavedShakeKey = 0,
+  initialCategory = "capture",
+  onCategoryChange,
 }: SettingsViewProps) {
   const [audioApps, setAudioApps] = useState<AudioAppInfo[]>([]);
   const [hwDevices, setHwDevices] = useState<HardwareDevicesInfo>({
@@ -423,19 +440,13 @@ export const SettingsView = memo(function SettingsView({
   const [advancedOpen, setAdvancedOpen] = useState(true);
   const [notifTypesOpen, setNotifTypesOpen] = useState(false);
   const [shakingUnsaved, setShakingUnsaved] = useState(false);
-  const [activeCategory, setActiveCategory] = useState<
-    | "capture"
-    | "devices"
-    | "storage"
-    | "screenshots"
-    | "keybinds"
-    | "appearance"
-    | "notifications"
-    | "startup"
-    | "advanced"
-    | "privacy"
-    | "about"
-  >("capture");
+  const [activeCategory, setActiveCategory] = useState<SettingsCategory>(
+    () => initialCategory || "capture"
+  );
+
+  useEffect(() => {
+    onCategoryChange?.(activeCategory);
+  }, [activeCategory, onCategoryChange]);
   const settingsContentRef = useRef<HTMLDivElement>(null);
   const advancedCardRef = useRef<HTMLElement>(null);
   const clipFmtInputRef = useRef<HTMLInputElement>(null);

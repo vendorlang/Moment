@@ -25,7 +25,10 @@ use recorder::{
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
@@ -609,6 +612,7 @@ pub fn sync_asset_protocol_scope(app: &AppHandle) {
 }
 
 fn graceful_shutdown(app: &AppHandle) {
+    APP_QUITTING.store(true, std::sync::atomic::Ordering::Release);
     screenshots::clear_frozen_capture();
     let state = app.state::<RecorderState>();
     let _ = stop_recording_inner(&state);
@@ -2800,7 +2804,11 @@ pub fn trim_process_working_set() {
     };
 
     unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        // Avoid paging out the active Media Foundation / WGC / audio capture working set while
+        // recording or buffering; still trim descendant WebView2 processes where UI RAM lives.
+        if !crate::mf_recorder::is_recording_active() {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
 
         // Also trim working sets of our own child WebView2 processes (msedgewebview2.exe)
         // without ever touching any unrelated system or user processes.
@@ -2856,9 +2864,10 @@ pub fn trim_process_working_set() {}
 /// Suspend a hidden WebView2 window so Windows reclaims its JS heap, decoded images,
 /// and GPU compositor memory while Rust background recording/clipping continues unaffected.
 pub fn suspend_webview(win: &tauri::WebviewWindow) {
+    let suspend_seq = MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire);
     #[cfg(target_os = "windows")]
     {
-        let _ = win.with_webview(|wv| unsafe {
+        let _ = win.with_webview(move |wv| unsafe {
             use webview2_com::Microsoft::Web::WebView2::Win32::{
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, ICoreWebView2_3, ICoreWebView2_19,
             };
@@ -2874,10 +2883,12 @@ pub fn suspend_webview(win: &tauri::WebviewWindow) {
                         .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
                 }
                 if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                    let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| {
-                        std::thread::spawn(|| {
-                            trim_process_working_set();
-                        });
+                    let handler = TrySuspendCompletedHandler::create(Box::new(move |_, _| {
+                        if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) == suspend_seq {
+                            std::thread::spawn(|| {
+                                trim_process_working_set();
+                            });
+                        }
                         Ok(())
                     }));
                     let _ = core3.TrySuspend(&handler);
@@ -2885,12 +2896,22 @@ pub fn suspend_webview(win: &tauri::WebviewWindow) {
             }
         });
     }
-    // Trim immediately and again once Chromium finishes async GC / GPU cache eviction
-    std::thread::spawn(|| {
+    // Trim immediately and again once Chromium finishes async GC / GPU cache eviction,
+    // cancelling immediately if the user reopens/restores the window.
+    std::thread::spawn(move || {
+        if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != suspend_seq {
+            return;
+        }
         trim_process_working_set();
         std::thread::sleep(std::time::Duration::from_millis(650));
+        if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != suspend_seq {
+            return;
+        }
         trim_process_working_set();
         std::thread::sleep(std::time::Duration::from_millis(1800));
+        if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != suspend_seq {
+            return;
+        }
         trim_process_working_set();
     });
 }
@@ -2899,15 +2920,15 @@ pub fn suspend_webview(win: &tauri::WebviewWindow) {
 pub fn resume_webview(win: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
-        let _ = win.with_webview(|wv| unsafe {
+        let _ = win.with_webview(move |wv| unsafe {
             use webview2_com::Microsoft::Web::WebView2::Win32::{
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2_3, ICoreWebView2_19,
             };
             use windows_core::Interface;
 
             let controller = wv.controller();
-            let _ = controller.SetIsVisible(true);
             if let Ok(core) = controller.CoreWebView2() {
+                // Resume renderer BEFORE toggling visibility so Chromium immediately starts thawing.
                 if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
                     let _ = core3.Resume();
                 }
@@ -2916,6 +2937,7 @@ pub fn resume_webview(win: &tauri::WebviewWindow) {
                         .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
                 }
             }
+            let _ = controller.SetIsVisible(true);
         });
     }
 }
@@ -3030,17 +3052,288 @@ fn spawn_session_lock_watcher(app: AppHandle) {
 #[cfg(not(target_os = "windows"))]
 fn spawn_session_lock_watcher(_app: AppHandle) {}
 
-pub(crate) fn show_main_window(app: &AppHandle, tab: Option<&str>) {
+static APP_QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAIN_VIS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MAIN_MINIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAIN_WANT_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static MAIN_UI_BOOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAIN_RECREATED_FOR_SHOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MAIN_UI_KEEP_ALIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static MAIN_UI_SNAPSHOT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static PENDING_TRAY_NAV: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static MAIN_WINDOW_BOUNDS: std::sync::Mutex<Option<MainWindowBounds>> =
+    std::sync::Mutex::new(None);
+
+#[derive(Debug, Clone, Copy)]
+struct MainWindowBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MainUiBootstrap {
+    snapshot: Option<String>,
+    pending_nav: Option<String>,
+    already_booted: bool,
+    show_on_ready: bool,
+    should_be_visible: bool,
+}
+
+#[tauri::command]
+fn save_main_ui_snapshot(snapshot: String) {
+    if let Ok(mut g) = MAIN_UI_SNAPSHOT.lock() {
+        *g = Some(snapshot);
+    }
+}
+
+#[tauri::command]
+fn get_main_ui_bootstrap() -> MainUiBootstrap {
+    let snapshot = MAIN_UI_SNAPSHOT.lock().ok().and_then(|g| g.clone());
+    let pending_nav = PENDING_TRAY_NAV.lock().ok().and_then(|mut g| g.take());
+    let already_booted = MAIN_UI_BOOTED.swap(true, std::sync::atomic::Ordering::AcqRel);
+    let show_on_ready = MAIN_RECREATED_FOR_SHOW.swap(false, std::sync::atomic::Ordering::AcqRel);
+    let should_be_visible = MAIN_WANT_VISIBLE.load(std::sync::atomic::Ordering::Acquire);
+    MainUiBootstrap {
+        snapshot,
+        pending_nav,
+        already_booted,
+        show_on_ready,
+        should_be_visible,
+    }
+}
+
+/// Reliably delivers `main-window-visibility: true` across WebView2's async `TrySuspend -> Resume`
+/// thaw window so the UI pops back immediately without ever requiring an Alt-Tab to wake up.
+fn notify_main_visible(app: &AppHandle, seq: u64) {
+    MAIN_WANT_VISIBLE.store(true, std::sync::atomic::Ordering::Release);
     if let Some(win) = app.get_webview_window("main") {
-        resume_webview(&win);
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
         let _ = win.emit("main-window-visibility", true);
     }
-    if let Some(t) = tab {
-        let _ = app.emit("tray-navigate", t);
+    let app_retry = app.clone();
+    std::thread::spawn(move || {
+        for delay_ms in [70u64, 150u64] {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq
+                || !MAIN_WANT_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
+            if let Some(win) = app_retry.get_webview_window("main") {
+                let _ = win.emit("main-window-visibility", true);
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn set_main_ui_keep_alive(keep_alive: bool) {
+    MAIN_UI_KEEP_ALIVE.store(keep_alive, std::sync::atomic::Ordering::Release);
+}
+
+#[tauri::command]
+fn show_main_window_ready(app: AppHandle) {
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_main.get_webview_window("main") {
+            let want_max = MAIN_WINDOW_BOUNDS
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .map(|b| b.maximized)
+                .unwrap_or(false);
+            if !win.is_visible().unwrap_or(false) {
+                resume_webview(&win);
+                let _ = win.show();
+                if want_max {
+                    let _ = win.maximize();
+                }
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        }
+    });
+}
+
+fn configure_main_window(app: &AppHandle, win: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = win.with_webview(move |wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
+            use windows_core::Interface;
+            if let Ok(core) = wv.controller().CoreWebView2() {
+                if let Ok(settings) = core.Settings() {
+                    if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                        let _ = s4.SetIsGeneralAutofillEnabled(false);
+                        let _ = s4.SetIsPasswordAutosaveEnabled(false);
+                    }
+                }
+            }
+        });
     }
+    if let Some(icon) = app.default_window_icon().cloned() {
+        let _ = win.set_icon(icon);
+    }
+}
+
+fn capture_main_window_bounds(win: &tauri::Window) {
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let maximized = win.is_maximized().unwrap_or(false);
+    if let Ok(mut guard) = MAIN_WINDOW_BOUNDS.lock() {
+        if maximized {
+            if let Some(prev) = *guard {
+                *guard = Some(MainWindowBounds {
+                    maximized: true,
+                    ..prev
+                });
+            } else {
+                *guard = Some(MainWindowBounds {
+                    x: 0,
+                    y: 0,
+                    width: 1340,
+                    height: 860,
+                    maximized: true,
+                });
+            }
+        } else if let (Ok(pos), Ok(size)) = (win.outer_position(), win.inner_size()) {
+            if size.width >= 600 && size.height >= 400 {
+                *guard = Some(MainWindowBounds {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                    maximized: false,
+                });
+            }
+        }
+    }
+}
+
+/// Suspends the hidden `main` WebView2 immediately after React unmounts, then completely destroys
+/// the `main` WebView2 window after `destroy_after_ms` so all `msedgewebview2.exe` processes exit
+/// (0 MB WebView2 RAM) while the native Rust recorder, shortcuts, and tray stay 100% active.
+fn schedule_main_tray_unload(app: &AppHandle, destroy_after_ms: u64) {
+    MAIN_WANT_VISIBLE.store(false, std::sync::atomic::Ordering::Release);
+    let seq = MAIN_VIS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let app_bg = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq {
+            return;
+        }
+        let app_susp = app_bg.clone();
+        let _ = app_bg.run_on_main_thread(move || {
+            if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq {
+                return;
+            }
+            if let Some(w) = app_susp.get_webview_window("main") {
+                if !w.is_visible().unwrap_or(false) {
+                    suspend_webview(&w);
+                }
+            }
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(destroy_after_ms));
+        if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq {
+            return;
+        }
+        if MAIN_UI_KEEP_ALIVE.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if !load_config().setup_completed {
+            return;
+        }
+        let app_destroy = app_bg.clone();
+        let _ = app_bg.run_on_main_thread(move || {
+            if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq {
+                return;
+            }
+            if MAIN_UI_KEEP_ALIVE.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if let Some(w) = app_destroy.get_webview_window("main") {
+                if !w.is_visible().unwrap_or(false) {
+                    let _ = w.destroy();
+                    std::thread::spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                        trim_process_working_set();
+                    });
+                }
+            }
+        });
+    });
+}
+
+pub(crate) fn show_main_window(app: &AppHandle, tab: Option<&str>) {
+    let seq = MAIN_VIS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    MAIN_MINIMIZED.store(false, std::sync::atomic::Ordering::Release);
+    MAIN_WANT_VISIBLE.store(true, std::sync::atomic::Ordering::Release);
+    let tab_owned = tab.map(|s| s.to_string());
+    let app_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(win) = app_main.get_webview_window("main") {
+            resume_webview(&win);
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            notify_main_visible(&app_main, seq);
+            if let Some(ref t) = tab_owned {
+                let _ = app_main.emit("tray-navigate", t.as_str());
+            }
+            return;
+        }
+
+        if let Some(t) = tab_owned {
+            if let Ok(mut g) = PENDING_TRAY_NAV.lock() {
+                *g = Some(t);
+            }
+        }
+
+        MAIN_RECREATED_FOR_SHOW.store(true, std::sync::atomic::Ordering::Release);
+        let saved_bounds = MAIN_WINDOW_BOUNDS.lock().ok().and_then(|g| *g);
+        // Show immediately with a dark `#111111` background so Chromium runs JS/React at full
+        // foreground speed (hidden WebView2 windows throttle JS & pause requestAnimationFrame)
+        // with zero white flash.
+        if let Ok(win) = WebviewWindowBuilder::new(
+            &app_main,
+            "main",
+            WebviewUrl::App("index.html".into()),
+        )
+        .title("Moment")
+        .inner_size(1340.0, 860.0)
+        .min_inner_size(880.0, 600.0)
+        .background_color(tauri::window::Color(17, 17, 17, 255))
+        .decorations(false)
+        .visible(false)
+        .build()
+        {
+            configure_main_window(&app_main, &win);
+            let mut want_max = false;
+            if let Some(b) = saved_bounds {
+                want_max = b.maximized;
+                if b.width >= 600 && b.height >= 400 && !b.maximized {
+                    let _ = win.set_size(PhysicalSize::new(b.width, b.height));
+                    let _ = win.set_position(PhysicalPosition::new(b.x, b.y));
+                } else {
+                    let _ = win.center();
+                }
+            } else {
+                let _ = win.center();
+            }
+            let _ = win.show();
+            if want_max {
+                let _ = win.maximize();
+            }
+            let _ = win.set_focus();
+            notify_main_visible(&app_main, seq);
+        }
+    });
 }
 
 pub(crate) fn execute_tray_action(app: &AppHandle, action: &str) {
@@ -3237,13 +3530,7 @@ pub fn run() {
             }
         })
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                resume_webview(&win);
-                let _ = win.show();
-                let _ = win.unminimize();
-                let _ = win.set_focus();
-                let _ = win.emit("main-window-visibility", true);
-            }
+            show_main_window(app, None);
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -3304,29 +3591,15 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
+            MAIN_WANT_VISIBLE.store(!cfg.start_minimized, std::sync::atomic::Ordering::Release);
             if let Some(win) = app.get_webview_window("main") {
-                #[cfg(target_os = "windows")]
-                {
-                    let _ = win.with_webview(|wv| unsafe {
-                        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4;
-                        use windows_core::Interface;
-                        if let Ok(core) = wv.controller().CoreWebView2() {
-                            if let Ok(settings) = core.Settings() {
-                                if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
-                                    let _ = s4.SetIsGeneralAutofillEnabled(false);
-                                    let _ = s4.SetIsPasswordAutosaveEnabled(false);
-                                }
-                            }
-                        }
-                    });
-                }
-                if let Some(icon) = app.default_window_icon().cloned() {
-                    let _ = win.set_icon(icon);
-                }
+                configure_main_window(app.handle(), &win);
                 let _ = win.center();
                 if !cfg.start_minimized {
+                    let seq = MAIN_VIS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                     let _ = win.show();
                     let _ = win.set_focus();
+                    notify_main_visible(app.handle(), seq);
                 }
             }
 
@@ -3338,19 +3611,14 @@ pub fn run() {
             let launched_autostart = std::env::args().any(|a| a == "--autostart");
             if cfg.start_minimized || launched_autostart {
                 if cfg.start_minimized {
-                    let app_suspend = app.handle().clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(800));
-                        let app_main = app_suspend.clone();
-                        let _ = app_suspend.run_on_main_thread(move || {
-                            if let Some(win) = app_main.get_webview_window("main") {
-                                if !win.is_visible().unwrap_or(false) {
-                                    let _ = win.emit("main-window-visibility", false);
-                                    suspend_webview(&win);
-                                }
-                            }
-                        });
-                    });
+                    if let Some(win) = app.get_webview_window("main") {
+                        if !win.is_visible().unwrap_or(false) {
+                            let _ = win.emit("main-window-visibility", false);
+                        }
+                    }
+                    // Suspend quickly and destroy the hidden main WebView2 so starting minimized
+                    // leaves zero msedgewebview2.exe processes running in the background.
+                    schedule_main_tray_unload(app.handle(), 1500);
                     let app_notify = app.handle().clone();
                     let buf_active = cfg.setup_completed;
                     std::thread::spawn(move || {
@@ -3410,34 +3678,89 @@ pub fn run() {
                 return;
             }
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let cfg = load_config();
-                    if cfg.minimize_to_tray_on_exit {
-                        let _ = window.emit("main-window-visibility", false);
-                        let _ = window.hide();
-                        let app_h = window.app_handle().clone();
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(160));
-                            let app_main = app_h.clone();
-                            let _ = app_h.run_on_main_thread(move || {
-                                if let Some(w) = app_main.get_webview_window("main") {
-                                    if !w.is_visible().unwrap_or(false) {
-                                        suspend_webview(&w);
-                                    }
-                                }
-                            });
-                        });
-                    } else {
-                        if let Some(w) = window.app_handle().get_webview_window("main") {
-                            resume_webview(&w);
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let cfg = load_config();
+                        if cfg.minimize_to_tray_on_exit {
+                            capture_main_window_bounds(window);
+                            MAIN_MINIMIZED.store(false, std::sync::atomic::Ordering::Release);
+                            MAIN_WANT_VISIBLE.store(false, std::sync::atomic::Ordering::Release);
+                            let _ = window.emit("main-window-visibility", false);
+                            let _ = window.hide();
+                            schedule_main_tray_unload(window.app_handle(), 4000);
+                        } else {
+                            let seq =
+                                MAIN_VIS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                            MAIN_MINIMIZED.store(false, std::sync::atomic::Ordering::Release);
+                            if let Some(w) = window.app_handle().get_webview_window("main") {
+                                resume_webview(&w);
+                            }
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                            notify_main_visible(window.app_handle(), seq);
+                            let _ = window.emit("confirm-exit-requested", ());
                         }
-                        let _ = window.show();
-                        let _ = window.unminimize();
-                        let _ = window.set_focus();
-                        let _ = window.emit("main-window-visibility", true);
-                        let _ = window.emit("confirm-exit-requested", ());
                     }
+                    WindowEvent::Resized(_) => {
+                        if !window.is_visible().unwrap_or(false) {
+                            return;
+                        }
+                        let minimized = window.is_minimized().unwrap_or(false);
+                        let was_minimized =
+                            MAIN_MINIMIZED.swap(minimized, std::sync::atomic::Ordering::AcqRel);
+                        if !was_minimized && minimized {
+                            // Unmount the full UI tree and suspend WebView2 while minimized to the
+                            // taskbar (keeping the taskbar icon intact & preserving all UI state).
+                            MAIN_WANT_VISIBLE.store(false, std::sync::atomic::Ordering::Release);
+                            let seq =
+                                MAIN_VIS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                            let _ = window.emit("main-window-visibility", false);
+                            let app_h = window.app_handle().clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(180));
+                                if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire) != seq {
+                                    return;
+                                }
+                                let app_main = app_h.clone();
+                                let _ = app_h.run_on_main_thread(move || {
+                                    if MAIN_VIS_SEQ.load(std::sync::atomic::Ordering::Acquire)
+                                        != seq
+                                    {
+                                        return;
+                                    }
+                                    if let Some(w) = app_main.get_webview_window("main") {
+                                        if w.is_minimized().unwrap_or(false) {
+                                            suspend_webview(&w);
+                                        }
+                                    }
+                                });
+                            });
+                        } else if was_minimized && !minimized {
+                            let seq =
+                                MAIN_VIS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                            if let Some(w) = window.app_handle().get_webview_window("main") {
+                                resume_webview(&w);
+                            }
+                            notify_main_visible(window.app_handle(), seq);
+                        } else if !minimized {
+                            capture_main_window_bounds(window);
+                        }
+                    }
+                    WindowEvent::Focused(true) => {
+                        if MAIN_MINIMIZED.swap(false, std::sync::atomic::Ordering::AcqRel)
+                            || !MAIN_WANT_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let seq =
+                                MAIN_VIS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                            if let Some(w) = window.app_handle().get_webview_window("main") {
+                                resume_webview(&w);
+                            }
+                            notify_main_visible(window.app_handle(), seq);
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -3556,7 +3879,18 @@ pub fn run() {
             set_ui_zoom,
             extract_wallpaper_theme,
             list_system_fonts,
+            save_main_ui_snapshot,
+            get_main_ui_bootstrap,
+            set_main_ui_keep_alive,
+            show_main_window_ready,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, event| {
+            if let RunEvent::ExitRequested { api, code, .. } = event {
+                if code.is_none() && !APP_QUITTING.load(std::sync::atomic::Ordering::Acquire) {
+                    api.prevent_exit();
+                }
+            }
+        });
 }
