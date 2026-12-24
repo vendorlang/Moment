@@ -59,6 +59,10 @@ pub struct EnvironmentReport {
     pub setup_completed: bool,
     pub ffmpeg_path: Option<String>,
     pub ffprobe_path: Option<String>,
+    /// True when FFmpeg is Moment's own isolated copy in `%LOCALAPPDATA%\Moment\bin`.
+    pub ffmpeg_managed: bool,
+    /// Combined on-disk size (bytes) of `ffmpeg.exe` + `ffprobe.exe` when present.
+    pub ffmpeg_size_bytes: Option<u64>,
     pub encoders: Vec<EncoderInfo>,
     pub audio_devices: Vec<String>,
     pub gpus: Vec<String>,
@@ -67,7 +71,10 @@ pub struct EnvironmentReport {
     pub app_bin_dir: String,
 }
 
-/// Locate a binary in custom dir, Moment's local bin, PATH, or common Windows install locations.
+/// Locate a binary strictly inside Moment's dedicated private bin directory
+/// (`%LOCALAPPDATA%\Moment\bin` or `<exe_dir>\bin`), or an explicit user-chosen custom folder.
+/// Never falls back to random system PATH / WinGet FFmpeg builds so Moment relies solely on
+/// its own verified binary.
 pub fn locate_binary(bin_name: &str, custom_dir: Option<&str>) -> Option<PathBuf> {
     let exe_name = if cfg!(target_os = "windows") && !bin_name.ends_with(".exe") {
         format!("{bin_name}.exe")
@@ -77,45 +84,23 @@ pub fn locate_binary(bin_name: &str, custom_dir: Option<&str>) -> Option<PathBuf
 
     let mut candidates: Vec<PathBuf> = Vec::new();
 
+    // 1. Explicit user-chosen folder override (if configured in Setup/Settings)
     if let Some(dir) = custom_dir {
-        let p = PathBuf::from(dir);
-        candidates.push(p.join(&exe_name));
-        candidates.push(p.join("bin").join(&exe_name));
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            candidates.push(p.join(&exe_name));
+            candidates.push(p.join("bin").join(&exe_name));
+        }
     }
 
+    // 2. Moment's dedicated isolated bin directory (%LOCALAPPDATA%\Moment\bin)
     candidates.push(app_data_dir().join("bin").join(&exe_name));
 
+    // 3. Bundled portable sidecar (<exe_dir>\bin)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             candidates.push(parent.join("bin").join(&exe_name));
-        }
-    }
-
-    if let Ok(path_var) = std::env::var("PATH") {
-        for entry in std::env::split_paths(&path_var) {
-            candidates.push(entry.join(&exe_name));
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        candidates.push(PathBuf::from(r"C:\ffmpeg\bin").join(&exe_name));
-        if let Some(local_app) = dirs::data_local_dir() {
-            candidates.push(local_app.join("Microsoft").join("WinGet").join("Links").join(&exe_name));
-            // Also check WinGet Gyan.FFmpeg package subdirectories if Links isn't on PATH yet
-            let winget_pkgs = local_app.join("Microsoft").join("WinGet").join("Packages");
-            if let Ok(entries) = fs::read_dir(&winget_pkgs) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if name.starts_with("Gyan.FFmpeg") {
-                        if let Ok(sub) = fs::read_dir(entry.path()) {
-                            for sub_entry in sub.flatten() {
-                                candidates.push(sub_entry.path().join("bin").join(&exe_name));
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -187,7 +172,7 @@ fn has_mf_video_encoder(subtype: &windows::core::GUID, hardware_only: bool) -> b
     }
 }
 
-fn detect_encoders(_ffmpeg_path: &Path) -> Vec<EncoderInfo> {
+fn detect_encoders() -> Vec<EncoderInfo> {
     let mut found = Vec::new();
 
     #[cfg(target_os = "windows")]
@@ -236,24 +221,46 @@ fn detect_encoders(_ffmpeg_path: &Path) -> Vec<EncoderInfo> {
     found
 }
 
-fn detect_dshow_audio_devices(ffmpeg_path: &Path) -> Vec<String> {
-    let Ok(out) = silent_command(ffmpeg_path)
-        .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    // FFmpeg prints dshow device list to stderr
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let mut devices = Vec::new();
-    for line in stderr.lines() {
-        if line.contains("(audio)") {
-            if let Some(start) = line.find('"') {
-                if let Some(end) = line[start + 1..].find('"') {
-                    let name = line[start + 1..start + 1 + end].to_string();
-                    if !devices.contains(&name) {
-                        devices.push(name);
+fn detect_windows_gpus() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let dxgi = crate::wgc_capture::list_capture_gpus();
+        if !dxgi.is_empty() {
+            return dxgi
+                .into_iter()
+                .map(|(_, name, vram_mb)| {
+                    if vram_mb >= 1024 {
+                        format!("{name} ({:.0} GB)", (vram_mb as f64) / 1024.0)
+                    } else {
+                        name
                     }
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn detect_native_audio_devices() -> Vec<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let mut devices = Vec::new();
+    if let Ok(devs) = host.output_devices() {
+        for d in devs {
+            if let Ok(name) = d.name() {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() && !devices.contains(&trimmed) {
+                    devices.push(trimmed);
+                }
+            }
+        }
+    }
+    if let Ok(devs) = host.input_devices() {
+        for d in devs {
+            if let Ok(name) = d.name() {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() && !devices.contains(&trimmed) {
+                    devices.push(trimmed);
                 }
             }
         }
@@ -261,97 +268,71 @@ fn detect_dshow_audio_devices(ffmpeg_path: &Path) -> Vec<String> {
     devices
 }
 
-fn detect_windows_gpus() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(out) = silent_shell("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                return String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
-        }
-    }
-    Vec::new()
-}
-
-fn detect_windows_sound_devices() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(out) = silent_shell("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Get-CimInstance Win32_SoundDevice | Where-Object {$_.Status -eq 'OK'} | Select-Object -ExpandProperty Name",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                return String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
-        }
-    }
-    Vec::new()
-}
-
 pub fn run_environment_check() -> EnvironmentReport {
     let cfg = load_config();
     let custom_dir = cfg.custom_ffmpeg_dir.as_deref();
+    let managed_bin_dir = app_data_dir().join("bin");
 
     let ffmpeg_path = locate_binary("ffmpeg", custom_dir);
     let ffprobe_path = locate_binary("ffprobe", custom_dir);
 
+    let ffmpeg_managed = ffmpeg_path
+        .as_ref()
+        .map(|p| p.starts_with(&managed_bin_dir))
+        .unwrap_or(false);
+    let ffmpeg_size_bytes = {
+        let f_sz = ffmpeg_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        let p_sz = ffprobe_path
+            .as_ref()
+            .and_then(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        let sum = f_sz + p_sz;
+        if sum > 0 { Some(sum) } else { None }
+    };
+
     let gpus = detect_windows_gpus();
+    // Always detect Media Foundation encoders and WASAPI audio devices natively (instant, no FFmpeg required).
+    let encoders = detect_encoders();
+    let audio_devices = detect_native_audio_devices();
 
-    // 1. FFmpeg check
-    let mut encoders = Vec::new();
-    let mut audio_devices = Vec::new();
-
+    // 1. Dedicated FFmpeg check
     let ffmpeg_check = if let Some(ref path) = ffmpeg_path {
         if let Some(ver) = check_binary_version(path) {
-            encoders = detect_encoders(path);
-            audio_devices = detect_dshow_audio_devices(path);
             DependencyCheck {
                 id: "ffmpeg".into(),
-                name: "Clip Processing Engine".into(),
+                name: "Dedicated FFmpeg Engine".into(),
                 required: true,
                 status: CheckStatus::Ready,
                 summary: ver,
-                detail: "Handles replay muxing, clip trimming, thumbnails, and audio waveforms.".into(),
+                detail: if ffmpeg_managed {
+                    "Isolated private build used exclusively by Moment for muxing, trimming, and exports.".into()
+                } else {
+                    "Using custom FFmpeg folder configured for Moment.".into()
+                },
                 path: Some(path.to_string_lossy().to_string()),
             }
         } else {
             DependencyCheck {
                 id: "ffmpeg".into(),
-                name: "Clip Processing Engine".into(),
+                name: "Dedicated FFmpeg Engine".into(),
                 required: true,
                 status: CheckStatus::Missing,
                 summary: "Found binary but failed to execute".into(),
-                detail: "Required for saving instant replays, trimming clips, and thumbnails.".into(),
+                detail: "Download Moment's dedicated FFmpeg build for saving replays, trimming, and thumbnails.".into(),
                 path: Some(path.to_string_lossy().to_string()),
             }
         }
     } else {
         DependencyCheck {
             id: "ffmpeg".into(),
-            name: "Clip Processing Engine".into(),
+            name: "Dedicated FFmpeg Engine".into(),
             required: true,
             status: CheckStatus::Missing,
-            summary: "Not found on PATH or in Moment's local bin".into(),
-            detail: "Required for saving instant replays, trimming clips, and generating thumbnails.".into(),
+            summary: "Not installed in Moment's private bin folder".into(),
+            detail: "Downloaded exclusively for Moment (SHA-256 verified) — never modifies your system PATH.".into(),
             path: None,
         }
     };
@@ -365,7 +346,7 @@ pub fn run_environment_check() -> EnvironmentReport {
                 required: true,
                 status: CheckStatus::Ready,
                 summary: ver,
-                detail: "Reads clip duration, resolution, and frame rate for the library.".into(),
+                detail: "Reads clip duration, resolution, audio tracks, and frame rate.".into(),
                 path: Some(path.to_string_lossy().to_string()),
             }
         } else {
@@ -375,7 +356,7 @@ pub fn run_environment_check() -> EnvironmentReport {
                 required: true,
                 status: CheckStatus::Missing,
                 summary: "Found binary but failed to execute".into(),
-                detail: "Included alongside Clip Processing Engine; needed to inspect recorded clips.".into(),
+                detail: "Installed alongside Moment's dedicated FFmpeg engine.".into(),
                 path: Some(path.to_string_lossy().to_string()),
             }
         }
@@ -385,44 +366,26 @@ pub fn run_environment_check() -> EnvironmentReport {
             name: "Media Metadata Inspector".into(),
             required: true,
             status: CheckStatus::Missing,
-            summary: "Not found on PATH or in Moment's local bin".into(),
-            detail: "Included with Clip Processing Engine. Needed to read clip metadata.".into(),
+            summary: "Installed automatically with Dedicated FFmpeg Engine".into(),
+            detail: "Reads clip metadata and audio tracks for the editor.".into(),
             path: None,
         }
     };
 
     // 3. Hardware Encoder / GPU check
     let hw_encoders: Vec<&EncoderInfo> = encoders.iter().filter(|e| e.hardware).collect();
-    let gpu_check = if ffmpeg_path.is_none() {
-        DependencyCheck {
-            id: "encoder".into(),
-            name: "Hardware Video Encoder".into(),
-            required: false,
-            status: if gpus.is_empty() {
-                CheckStatus::Warning
-            } else {
-                CheckStatus::Ready
-            },
-            summary: if gpus.is_empty() {
-                "Using Windows Media Foundation capture".into()
-            } else {
-                format!("Detected GPU: {} (native GPU capture ready)", gpus.join(", "))
-            },
-            detail: "NVENC, AMD AMF, or Intel QSV keep gameplay FPS high while clipping.".into(),
-            path: None,
-        }
-    } else if !hw_encoders.is_empty() {
+    let gpu_check = if !hw_encoders.is_empty() {
         let names: Vec<String> = hw_encoders.iter().map(|e| e.label.clone()).collect();
         DependencyCheck {
             id: "encoder".into(),
             name: "Hardware Video Encoder".into(),
             required: false,
             status: CheckStatus::Ready,
-            summary: names.join(", "),
+            summary: names.join(" • "),
             detail: if gpus.is_empty() {
-                "Hardware encoding available for low-overhead capture.".into()
+                "Hardware encoding ready via Windows Media Foundation.".into()
             } else {
-                format!("GPU: {}", gpus.join(", "))
+                gpus.join(" • ")
             },
             path: None,
         }
@@ -432,36 +395,21 @@ pub fn run_environment_check() -> EnvironmentReport {
             name: "Hardware Video Encoder".into(),
             required: false,
             status: CheckStatus::Warning,
-            summary: "No GPU encoder detected — will fall back to CPU".into(),
-            detail: "Recording still works using CPU encoding, though GPU encoding is lighter.".into(),
+            summary: "No hardware encoder detected — using CPU fallback".into(),
+            detail: "Recording works via software H.264, though a GPU encoder uses less CPU.".into(),
             path: None,
         }
     };
 
     // 4. Audio devices check
-    let fallback_sound = if audio_devices.is_empty() {
-        detect_windows_sound_devices()
-    } else {
-        Vec::new()
-    };
     let audio_check = if !audio_devices.is_empty() {
         DependencyCheck {
             id: "audio".into(),
             name: "Audio Capture Devices".into(),
             required: false,
             status: CheckStatus::Ready,
-            summary: format!("{} DirectShow audio input(s) ready", audio_devices.len()),
-            detail: audio_devices.join(" • "),
-            path: None,
-        }
-    } else if !fallback_sound.is_empty() {
-        DependencyCheck {
-            id: "audio".into(),
-            name: "Audio Capture Devices".into(),
-            required: false,
-            status: CheckStatus::Ready,
-            summary: format!("{} Windows audio device(s) ready", fallback_sound.len()),
-            detail: fallback_sound.join(" • "),
+            summary: format!("{} WASAPI audio device(s) detected", audio_devices.len()),
+            detail: audio_devices.iter().take(4).cloned().collect::<Vec<_>>().join(" • "),
             path: None,
         }
     } else {
@@ -470,8 +418,8 @@ pub fn run_environment_check() -> EnvironmentReport {
             name: "Audio Capture Devices".into(),
             required: false,
             status: CheckStatus::Warning,
-            summary: "No DirectShow audio inputs detected".into(),
-            detail: "Video-only capture works; enable Stereo Mix or a microphone for audio.".into(),
+            summary: "No audio endpoints detected".into(),
+            detail: "Video-only capture works; connect headphones or a microphone for audio.".into(),
             path: None,
         }
     };
@@ -529,12 +477,14 @@ pub fn run_environment_check() -> EnvironmentReport {
         setup_completed: cfg.setup_completed,
         ffmpeg_path: ffmpeg_path.map(|p| p.to_string_lossy().to_string()),
         ffprobe_path: ffprobe_path.map(|p| p.to_string_lossy().to_string()),
+        ffmpeg_managed,
+        ffmpeg_size_bytes,
         encoders,
         audio_devices,
         gpus,
         clips_dir: clips_dir_path.to_string_lossy().to_string(),
         custom_ffmpeg_dir: cfg.custom_ffmpeg_dir,
-        app_bin_dir: app_data_dir().join("bin").to_string_lossy().to_string(),
+        app_bin_dir: managed_bin_dir.to_string_lossy().to_string(),
     }
 }
 

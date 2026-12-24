@@ -22,6 +22,8 @@ export interface EnvironmentReport {
   setup_completed: boolean;
   ffmpeg_path: string | null;
   ffprobe_path: string | null;
+  ffmpeg_managed?: boolean;
+  ffmpeg_size_bytes?: number | null;
   encoders: EncoderInfo[];
   audio_devices: string[];
   gpus: string[];

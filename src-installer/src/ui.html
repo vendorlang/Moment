@@ -1,0 +1,880 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Moment Setup</title>
+<style>
+  :root {
+    --bg: #0d0d0d;
+    --surface: #141414;
+    --surface-2: #1c1c1c;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #fafafa;
+    --text-secondary: #a1a1aa;
+    --muted: #71717a;
+    --accent: #fafafa;
+    --accent-fg: #09090b;
+    --danger: #ef4444;
+  }
+
+  * {
+    box-sizing: border-box;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Inter", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+
+  .titlebar {
+    height: 40px;
+    padding: 0 10px 0 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    cursor: default;
+    flex-shrink: 0;
+  }
+
+  .titlebar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    pointer-events: none;
+  }
+
+  .titlebar-dot {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    object-fit: cover;
+  }
+
+  .titlebar-actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .tb-btn {
+    width: 30px;
+    height: 26px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .tb-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text);
+  }
+
+  .tb-btn.close:hover {
+    background: rgba(239, 68, 68, 0.85);
+    color: #fff;
+  }
+
+  .body {
+    flex: 1;
+    padding: 22px 24px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-height: 0;
+  }
+
+  .hero {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .app-badge {
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    overflow: hidden;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .app-badge img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .hero-text {
+    min-width: 0;
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+  }
+
+  .ver-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    color: var(--text-secondary);
+  }
+
+  .subtitle {
+    margin: 3px 0 0;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .path-row {
+    padding: 12px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .path-info {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .row-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+
+  .path-val {
+    font-size: 12px;
+    font-family: "Cascadia Code", Consolas, monospace;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .opt-row {
+    padding: 11px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+
+  .opt-row:last-child {
+    border-bottom: none;
+  }
+
+  .opt-row:hover {
+    background: rgba(255, 255, 255, 0.025);
+  }
+
+  .opt-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .opt-sub {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-top: 1px;
+  }
+
+  .mini-tag {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+  }
+
+  .switch {
+    width: 34px;
+    height: 19px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    position: relative;
+    transition: background 0.15s ease, border-color 0.15s ease;
+    flex-shrink: 0;
+  }
+
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--text-secondary);
+    transition: transform 0.15s ease, background 0.15s ease;
+  }
+
+  .switch.on {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .switch.on::after {
+    transform: translateX(15px);
+    background: var(--accent-fg);
+  }
+
+  .btn {
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    transition: opacity 0.12s ease, background 0.12s ease, transform 0.1s ease;
+  }
+
+  .btn:active {
+    transform: scale(0.985);
+  }
+
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    opacity: 0.9;
+  }
+
+  .btn-secondary {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    background: #252525;
+  }
+
+  .btn-danger {
+    background: rgba(239, 68, 68, 0.15);
+    border-color: rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
+  }
+
+  .btn-danger:hover:not(:disabled) {
+    background: rgba(239, 68, 68, 0.25);
+  }
+
+  .btn-sm {
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+
+  .footer {
+    margin-top: auto;
+    padding: 14px 24px;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .footer-note {
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .footer-btns {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Progress View */
+  .progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .progress-meta {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .progress-pct {
+    font-weight: 600;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 0.2s ease-out;
+  }
+
+  .steps-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .step-item {
+    padding: 11px 14px;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+
+  .step-item:last-child {
+    border-bottom: none;
+  }
+
+  .step-item.active {
+    color: var(--text);
+  }
+
+  .step-item.done {
+    color: var(--text-secondary);
+  }
+
+  .step-dot {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border-strong);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    font-size: 10px;
+  }
+
+  .step-item.done .step-dot {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  .step-item.active .step-dot {
+    border-color: var(--accent);
+    border-top-color: transparent;
+    animation: spin 0.75s linear infinite;
+  }
+
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+
+  .done-center {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 10px;
+    padding: 8px 16px;
+  }
+
+  .done-circle {
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--accent-fg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 4px;
+  }
+
+  .error-box {
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(239, 68, 68, 0.1);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+    color: #fca5a5;
+    font-size: 12px;
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  .hidden {
+    display: none !important;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="titlebar" id="titlebar">
+    <div class="titlebar-left">
+      <img class="titlebar-dot" id="tbIcon" alt="" />
+      <span id="tbTitle">Moment Setup</span>
+    </div>
+    <div class="titlebar-actions">
+      <button class="tb-btn" id="btnMin" title="Minimize" aria-label="Minimize">
+        <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+      <button class="tb-btn close" id="btnClose" title="Close" aria-label="Close">
+        <svg width="12" height="12" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- VIEW 1: INSTALL OPTIONS -->
+  <div class="body" id="viewSetup">
+    <div class="hero">
+      <div class="app-badge"><img id="heroIcon" alt="Moment" /></div>
+      <div class="hero-text">
+        <div class="title-row">
+          <h1 id="heroTitle">Install Moment</h1>
+          <span class="ver-pill" id="verPill">v1.3.5</span>
+        </div>
+        <p class="subtitle" id="heroSub">Lightweight instant replay &amp; game clipping for Windows.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="path-row">
+        <div class="path-info">
+          <div class="row-label">Install Location</div>
+          <div class="path-val" id="installPathText">Loading...</div>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btnBrowse">Change</button>
+      </div>
+
+      <div class="opt-row" id="rowFfmpeg">
+        <div>
+          <div class="opt-title">
+            Dedicated FFmpeg clip engine
+            <span class="mini-tag" id="ffmpegTag">Recommended</span>
+          </div>
+          <div class="opt-sub">Private build stored solely for Moment (never touches system PATH)</div>
+        </div>
+        <div class="switch on" id="swFfmpeg"></div>
+      </div>
+
+      <div class="opt-row" id="rowDesktop">
+        <div>
+          <div class="opt-title">Create Desktop shortcut</div>
+          <div class="opt-sub">Add a Moment shortcut to your desktop</div>
+        </div>
+        <div class="switch on" id="swDesktop"></div>
+      </div>
+
+      <div class="opt-row" id="rowStartup">
+        <div>
+          <div class="opt-title">Launch on Windows startup</div>
+          <div class="opt-sub">Starts minimized in tray so instant replay is always ready</div>
+        </div>
+        <div class="switch on" id="swStartup"></div>
+      </div>
+    </div>
+
+    <div class="error-box hidden" id="setupErr"></div>
+  </div>
+
+  <!-- VIEW 2: INSTALLING PROGRESS -->
+  <div class="body hidden" id="viewProgress">
+    <div class="hero">
+      <div class="app-badge"><img id="progIcon" alt="Moment" /></div>
+      <div class="hero-text">
+        <div class="title-row">
+          <h1 id="progTitle">Installing Moment</h1>
+          <span class="ver-pill" id="progVerPill">v1.3.5</span>
+        </div>
+        <p class="subtitle" id="progDetail">Preparing installation...</p>
+      </div>
+    </div>
+
+    <div class="progress-wrap">
+      <div class="progress-meta">
+        <span id="progStageLabel">Starting...</span>
+        <span class="progress-pct" id="progPct">0%</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" id="progFill"></div>
+      </div>
+    </div>
+
+    <div class="panel steps-list">
+      <div class="step-item" id="step0"><span class="step-dot"></span><span>Preparing install directory &amp; stopping running instances</span></div>
+      <div class="step-item" id="step1"><span class="step-dot"></span><span>Extracting Moment application &amp; uninstaller</span></div>
+      <div class="step-item" id="step2"><span class="step-dot"></span><span id="step2Label">Installing dedicated private FFmpeg clip engine</span></div>
+      <div class="step-item" id="step3"><span class="step-dot"></span><span>Creating shortcuts &amp; registering Windows app</span></div>
+    </div>
+
+    <div class="error-box hidden" id="progErr"></div>
+  </div>
+
+  <!-- VIEW 3: COMPLETE -->
+  <div class="body hidden" id="viewDone">
+    <div class="done-center">
+      <div class="done-circle">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none"><path d="M5 13l4 4L19 7" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </div>
+      <h1 id="doneTitle">Moment is ready</h1>
+      <p class="subtitle" id="doneSub">Installation completed cleanly. Launch Moment to start clipping.</p>
+    </div>
+  </div>
+
+  <!-- VIEW 4: UNINSTALL -->
+  <div class="body hidden" id="viewUninstall">
+    <div class="hero">
+      <div class="app-badge"><img id="uninstIcon" alt="Moment" /></div>
+      <div class="hero-text">
+        <div class="title-row">
+          <h1>Uninstall Moment</h1>
+          <span class="ver-pill" id="uninstVerPill">v1.3.5</span>
+        </div>
+        <p class="subtitle">Remove the Moment application, shortcuts, and startup entry.</p>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="opt-row" id="rowRemoveData">
+        <div>
+          <div class="opt-title">Also remove settings &amp; private FFmpeg</div>
+          <div class="opt-sub">Your saved clips and screenshots are never deleted</div>
+        </div>
+        <div class="switch" id="swRemoveData"></div>
+      </div>
+    </div>
+
+    <div class="error-box hidden" id="uninstErr"></div>
+  </div>
+
+  <footer class="footer" id="footerBar">
+    <span class="footer-note" id="footerNote">Per-user install • No admin required</span>
+    <div class="footer-btns" id="footerBtns">
+      <button class="btn btn-primary" id="btnInstall">Install Moment</button>
+    </div>
+  </footer>
+</div>
+
+<script>
+  const send = (obj) => {
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.postMessage(JSON.stringify(obj));
+    }
+  };
+
+  let state = {
+    mode: "install",
+    version: "1.3.5",
+    installDir: "",
+    alreadyInstalled: false,
+    ffmpegInstalled: false,
+    installFfmpeg: true,
+    desktopShortcut: true,
+    startWithWindows: true,
+    removeData: false,
+    busy: false,
+    installedExe: "",
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  // Drag titlebar
+  $("titlebar").addEventListener("mousedown", (e) => {
+    if (e.target.closest("button")) return;
+    if (e.button === 0) send({ cmd: "drag" });
+  });
+  $("btnMin").addEventListener("click", () => send({ cmd: "minimize" }));
+  $("btnClose").addEventListener("click", () => {
+    if (!state.busy) send({ cmd: "close" });
+  });
+
+  function syncSwitches() {
+    $("swFfmpeg").classList.toggle("on", state.installFfmpeg);
+    $("swDesktop").classList.toggle("on", state.desktopShortcut);
+    $("swStartup").classList.toggle("on", state.startWithWindows);
+    $("swRemoveData").classList.toggle("on", state.removeData);
+  }
+
+  $("rowFfmpeg").addEventListener("click", () => {
+    state.installFfmpeg = !state.installFfmpeg;
+    syncSwitches();
+  });
+  $("rowDesktop").addEventListener("click", () => {
+    state.desktopShortcut = !state.desktopShortcut;
+    syncSwitches();
+  });
+  $("rowStartup").addEventListener("click", () => {
+    state.startWithWindows = !state.startWithWindows;
+    syncSwitches();
+  });
+  $("rowRemoveData").addEventListener("click", () => {
+    state.removeData = !state.removeData;
+    syncSwitches();
+  });
+  $("btnBrowse").addEventListener("click", () => send({ cmd: "browse", install_dir: state.installDir }));
+
+  function showView(id) {
+    ["viewSetup", "viewProgress", "viewDone", "viewUninstall"].forEach((v) => {
+      $(v).classList.toggle("hidden", v !== id);
+    });
+  }
+
+  function setStepState(activeIdx, doneUpTo) {
+    for (let i = 0; i < 4; i++) {
+      const el = $("step" + i);
+      const dot = el.querySelector(".step-dot");
+      el.classList.remove("active", "done");
+      dot.textContent = "";
+      if (i <= doneUpTo) {
+        el.classList.add("done");
+        dot.textContent = "✓";
+      } else if (i === activeIdx) {
+        el.classList.add("active");
+      }
+    }
+  }
+
+  function bindInstallFooter() {
+    $("footerNote").textContent = "Per-user install • No admin required";
+    $("footerBtns").innerHTML = `<button class="btn btn-primary" id="btnInstall">${state.alreadyInstalled ? "Update Moment" : "Install Moment"}</button>`;
+    $("btnInstall").addEventListener("click", startInstall);
+  }
+
+  function bindUninstallFooter() {
+    $("footerNote").textContent = "Clips & screenshots remain safe";
+    $("footerBtns").innerHTML = `
+      <button class="btn btn-secondary" id="btnCancelUninst">Cancel</button>
+      <button class="btn btn-danger" id="btnConfirmUninst">Uninstall</button>
+    `;
+    $("btnCancelUninst").addEventListener("click", () => send({ cmd: "close" }));
+    $("btnConfirmUninst").addEventListener("click", startUninstall);
+  }
+
+  function startInstall() {
+    state.busy = true;
+    $("btnClose").disabled = true;
+    $("progErr").classList.add("hidden");
+    $("progTitle").textContent = state.alreadyInstalled ? "Updating Moment" : "Installing Moment";
+    $("step2Label").textContent = state.installFfmpeg
+      ? (state.ffmpegInstalled ? "Verifying private FFmpeg clip engine" : "Downloading dedicated private FFmpeg clip engine")
+      : "Skipping FFmpeg download (installable anytime in Setup)";
+    setStepState(0, -1);
+    $("progFill").style.width = "4%";
+    $("progPct").textContent = "4%";
+    showView("viewProgress");
+    $("footerNote").textContent = "Please wait — this only takes a moment...";
+    $("footerBtns").innerHTML = `<button class="btn btn-secondary" disabled>Installing...</button>`;
+    send({
+      cmd: "install",
+      install_dir: state.installDir,
+      install_ffmpeg: state.installFfmpeg,
+      desktop_shortcut: state.desktopShortcut,
+      start_with_windows: state.startWithWindows,
+    });
+  }
+
+  function startUninstall() {
+    state.busy = true;
+    $("btnClose").disabled = true;
+    $("uninstErr").classList.add("hidden");
+    $("footerNote").textContent = "Removing Moment...";
+    $("footerBtns").innerHTML = `<button class="btn btn-secondary" disabled>Uninstalling...</button>`;
+    send({
+      cmd: "uninstall",
+      remove_data: state.removeData,
+    });
+  }
+
+  window.addEventListener("DOMContentLoaded", () => {
+    if (window.chrome && window.chrome.webview) {
+      window.chrome.webview.addEventListener("message", (event) => {
+        const msg = typeof event.data === "string" ? JSON.parse(event.data) : event.data;
+        if (!msg || !msg.type) return;
+
+        if (msg.type === "init") {
+          state.mode = msg.mode || "install";
+          state.version = msg.version || "1.3.5";
+          state.installDir = msg.install_dir || "";
+          state.alreadyInstalled = Boolean(msg.already_installed);
+          state.ffmpegInstalled = Boolean(msg.ffmpeg_installed);
+          state.installFfmpeg = true;
+
+          const verText = "v" + state.version;
+          ["verPill", "progVerPill", "uninstVerPill"].forEach((id) => ($(id).textContent = verText));
+          if (msg.icon_data_uri) {
+            ["tbIcon", "heroIcon", "progIcon", "uninstIcon"].forEach((id) => ($(id).src = msg.icon_data_uri));
+          }
+          $("installPathText").textContent = state.installDir;
+          if (state.alreadyInstalled) {
+            $("heroTitle").textContent = "Update Moment";
+            $("heroSub").textContent = "Existing installation detected. Update in place while keeping your clips & settings.";
+          }
+          if (state.ffmpegInstalled) {
+            $("ffmpegTag").textContent = "Installed";
+          }
+          syncSwitches();
+
+          if (state.mode === "uninstall") {
+            $("tbTitle").textContent = "Uninstall Moment";
+            showView("viewUninstall");
+            bindUninstallFooter();
+          } else {
+            $("tbTitle").textContent = "Moment Setup";
+            showView("viewSetup");
+            bindInstallFooter();
+          }
+        } else if (msg.type === "install_dir") {
+          state.installDir = msg.dir;
+          $("installPathText").textContent = state.installDir;
+        } else if (msg.type === "progress") {
+          const pct = Math.max(0, Math.min(100, msg.percent || 0));
+          $("progFill").style.width = pct + "%";
+          $("progPct").textContent = pct + "%";
+          $("progStageLabel").textContent = msg.stage || "";
+          $("progDetail").textContent = msg.detail || "";
+          setStepState(msg.step, msg.step - 1);
+        } else if (msg.type === "done") {
+          state.busy = false;
+          $("btnClose").disabled = false;
+          state.installedExe = msg.exe_path || "";
+          setStepState(-1, 3);
+          $("progFill").style.width = "100%";
+          $("progPct").textContent = "100%";
+          if (msg.mode === "uninstall") {
+            $("doneTitle").textContent = "Moment uninstalled";
+            $("doneSub").textContent = "Moment has been removed from your PC. Your clips were kept safe.";
+            showView("viewDone");
+            $("footerNote").textContent = "Uninstall complete";
+            $("footerBtns").innerHTML = `<button class="btn btn-primary" id="btnDoneClose">Close</button>`;
+            $("btnDoneClose").addEventListener("click", () => send({ cmd: "close" }));
+          } else {
+            $("doneTitle").textContent = state.alreadyInstalled ? "Moment updated" : "Moment is ready";
+            $("doneSub").textContent = "Installed cleanly to " + state.installDir;
+            showView("viewDone");
+            $("footerNote").textContent = "Ready to clip";
+            $("footerBtns").innerHTML = `
+              <button class="btn btn-secondary" id="btnFinishClose">Close</button>
+              <button class="btn btn-primary" id="btnLaunch">Launch Moment</button>
+            `;
+            $("btnFinishClose").addEventListener("click", () => send({ cmd: "close" }));
+            $("btnLaunch").addEventListener("click", () => send({ cmd: "launch", exe_path: state.installedExe }));
+          }
+        } else if (msg.type === "error") {
+          state.busy = false;
+          $("btnClose").disabled = false;
+          const targetErr = state.mode === "uninstall" ? $("uninstErr") : $("progErr");
+          targetErr.textContent = msg.message || "Operation failed.";
+          targetErr.classList.remove("hidden");
+          if (state.mode === "uninstall") {
+            bindUninstallFooter();
+          } else {
+            $("footerNote").textContent = "Installation failed";
+            $("footerBtns").innerHTML = `
+              <button class="btn btn-secondary" id="btnBack">Back</button>
+              <button class="btn btn-primary" id="btnRetry">Retry</button>
+            `;
+            $("btnBack").addEventListener("click", () => {
+              showView("viewSetup");
+              bindInstallFooter();
+            });
+            $("btnRetry").addEventListener("click", startInstall);
+          }
+        }
+      });
+    }
+    send({ cmd: "ready" });
+  });
+</script>
+</body>
+</html>

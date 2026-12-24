@@ -18,6 +18,7 @@ dist-ssr/
 # Rust / Tauri Build Outputs & Binaries
 target/
 src-tauri/target/
+src-installer/target/
 src-tauri/gen/schemas/
 *.exe
 *.msi

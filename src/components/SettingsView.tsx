@@ -42,7 +42,7 @@ import type {
 import { CustomSelect, type SelectOption } from "./CustomSelect";
 import { useAnimatedMenu } from "../hooks/useAnimatedMenu";
 import { useClampedMenuRef, useDismissContextMenu } from "../hooks/useViewportMenu";
-import { SetupScreen } from "./SetupScreen";
+import { SetupScreen, type FfmpegDownloadProgress } from "./SetupScreen";
 
 export type SettingsCategory =
   | "capture"
@@ -61,6 +61,7 @@ interface SettingsViewProps {
   report: EnvironmentReport | null;
   checking: boolean;
   downloading: boolean;
+  downloadProgress?: FfmpegDownloadProgress | null;
   installError: string | null;
   onRecheck: () => void;
   onDownloadFfmpeg: () => void;
@@ -259,6 +260,7 @@ export const SettingsView = memo(function SettingsView({
   report,
   checking,
   downloading,
+  downloadProgress = null,
   installError,
   onRecheck,
   onDownloadFfmpeg,
@@ -3070,6 +3072,7 @@ export const SettingsView = memo(function SettingsView({
                 report={report}
                 checking={checking}
                 downloading={downloading}
+                downloadProgress={downloadProgress}
                 installError={installError}
                 onRecheck={onRecheck}
                 onDownloadFfmpeg={onDownloadFfmpeg}

@@ -21,7 +21,11 @@ import {
   Star,
   PanelLeft,
 } from "lucide-react";
-import { SetupScreen } from "./components/SetupScreen";
+import {
+  SetupScreen,
+  type FfmpegDownloadProgress,
+  type QuickSetupSelection,
+} from "./components/SetupScreen";
 import { useAnimatedMenu } from "./hooks/useAnimatedMenu";
 import { useClampedMenuRef, useDismissContextMenu } from "./hooks/useViewportMenu";
 import { ClipsView } from "./components/ClipsView";
@@ -206,6 +210,7 @@ function MainApp() {
   const [report, setReport] = useState<EnvironmentReport | null>(null);
   const [checking, setChecking] = useState(true);
   const [downloading, setDownloading] = useState(false);
+  const [ffmpegProgress, setFfmpegProgress] = useState<FfmpegDownloadProgress | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
   const [enteredApp, setEnteredApp] = useState(true);
   const [activeTab, setActiveTab] = useState<Tab>("clips");
@@ -1611,6 +1616,17 @@ function MainApp() {
       "download-progress",
       (event) => {
         const p = event.payload;
+        if (p.id === "ffmpeg-download") {
+          if (p.stage === "downloading" || p.stage === "extracting") {
+            setFfmpegProgress({
+              stage: p.stage,
+              percent: typeof p.percent === "number" ? p.percent : null,
+              detail: p.detail,
+            });
+          } else {
+            setFfmpegProgress(null);
+          }
+        }
         if (p.stage === "downloading" || p.stage === "extracting") {
           upsertToast({
             id: p.id,
@@ -1882,6 +1898,11 @@ function MainApp() {
 
   const handleDownloadFfmpeg = async () => {
     setDownloading(true);
+    setFfmpegProgress({
+      stage: "downloading",
+      percent: 0,
+      detail: "Connecting to gyan.dev...",
+    });
     setInstallError(null);
     try {
       const res = await invoke<EnvironmentReport>("download_ffmpeg");
@@ -1890,6 +1911,7 @@ function MainApp() {
       setInstallError(String(err));
     } finally {
       setDownloading(false);
+      setFfmpegProgress(null);
     }
   };
 
@@ -1988,7 +2010,59 @@ function MainApp() {
     }
   };
 
-  const handleContinue = async () => {
+  const handleContinue = async (quickSetup?: QuickSetupSelection) => {
+    if (quickSetup) {
+      setFps(quickSetup.fps);
+      setResolution(quickSetup.resolution);
+      setBufferSeconds(quickSetup.bufferSeconds);
+      try {
+        await invoke("save_capture_settings", {
+          settings: {
+            encoder: selectedEncoder,
+            fps: quickSetup.fps,
+            resolution: quickSetup.resolution ? Number(quickSetup.resolution) : null,
+            buffer_seconds: quickSetup.bufferSeconds,
+            audio_tracks: audioTracks,
+            output_device: outputDevice || null,
+            mic_device: micDevice || null,
+            gpu_index: gpuIndex === "" ? null : Number(gpuIndex),
+            monitor_index: monitorIndex === "" ? null : Number(monitorIndex),
+            video_quality: videoQuality,
+            custom_bitrate_mbps: customBitrateMbps,
+            audio_bitrate_kbps: audioBitrateKbps,
+            capture_framing: captureFraming,
+          },
+        });
+        setAppliedCapture((prev) =>
+          prev
+            ? {
+                ...prev,
+                fps: quickSetup.fps,
+                resolution: quickSetup.resolution,
+                bufferSeconds: quickSetup.bufferSeconds,
+              }
+            : prev
+        );
+      } catch {
+        // Non-fatal
+      }
+      try {
+        const st = await invoke<{
+          start_with_windows: boolean;
+          start_minimized: boolean;
+          minimize_to_tray_on_exit: boolean;
+        }>("set_startup_settings", {
+          startWithWindows: quickSetup.startWithWindows,
+          startMinimized: quickSetup.startWithWindows ? true : startMinimized,
+          minimizeToTrayOnExit,
+        });
+        setStartWithWindows(st.start_with_windows);
+        setStartMinimized(st.start_minimized);
+        setMinimizeToTrayOnExit(st.minimize_to_tray_on_exit);
+      } catch {
+        // Non-fatal
+      }
+    }
     try {
       await invoke("complete_setup");
     } catch {
@@ -3319,6 +3393,7 @@ function MainApp() {
             report={report}
             checking={checking}
             downloading={downloading}
+            downloadProgress={ffmpegProgress}
             installError={installError}
             onRecheck={() => runCheck(false)}
             onDownloadFfmpeg={handleDownloadFfmpeg}
@@ -3326,6 +3401,11 @@ function MainApp() {
             onSetCustomDir={handleSetCustomDir}
             onChangeClipsDir={handleChangeClipsDir}
             onContinue={handleContinue}
+            initialFps={fps}
+            initialResolution={resolution}
+            initialBufferSeconds={bufferSeconds}
+            initialStartWithWindows={startWithWindows}
+            clipShortcut={clipShortcut}
           />
         </div>
       </div>
@@ -3579,6 +3659,7 @@ function MainApp() {
               report={report}
               checking={checking}
               downloading={downloading}
+              downloadProgress={ffmpegProgress}
               installError={installError}
               onRecheck={() => runCheck(false)}
               onDownloadFfmpeg={handleDownloadFfmpeg}
